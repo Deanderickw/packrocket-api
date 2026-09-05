@@ -122,6 +122,25 @@ function getCrewLabels(crewType) {
   return CREW_TYPE_LABELS[crewType] || CREW_TYPE_LABELS.truck
 }
 
+// Parses movers.gallery_urls into a plain array of URL strings.
+// Stored as a JSON string (same pattern as business_hours below), but this
+// tolerates it already being an array (e.g. if the column is jsonb) and
+// falls back to the legacy single photo_url field for movers that were
+// never migrated to the multi-photo gallery.
+function parseGalleryUrls(row) {
+  if (!row) return []
+  try {
+    if (Array.isArray(row.gallery_urls)) return row.gallery_urls.filter(Boolean)
+    if (row.gallery_urls) {
+      const parsed = JSON.parse(row.gallery_urls)
+      if (Array.isArray(parsed)) return parsed.filter(Boolean)
+    }
+  } catch (e) {
+    // fall through to legacy handling below
+  }
+  return row.photo_url ? [row.photo_url] : []
+}
+
 function mapProfileToMover(profileRow) {
   if (!profileRow) return {}
   return {
@@ -309,7 +328,13 @@ function mapMoverToAirtableShape(mover) {
         : [],
       Logo: mover.logo_url ? [{ url: mover.logo_url }] : [],
       ["Hero Photo"]: mover.hero_photo_url ? [{ url: mover.hero_photo_url }] : [],
-      Photo: mover.photo_url ? [{ url: mover.photo_url }] : [],
+      // Gallery photos — up to 5 photos the mover can upload/delete directly
+      // from the dashboard (see /api/upload-gallery-photo and
+      // /api/delete-gallery-photo below). Backed by movers.gallery_urls, a
+      // JSON array of storage URLs; falls back to the legacy single
+      // photo_url column for movers who haven't uploaded any gallery photos
+      // through the new flow yet.
+      Photo: parseGalleryUrls(mover).map((url) => ({ url })),
       Description: mover.description || "",
       ["Service Areas"]: mover.service_areas || "",
       Services: mover.services
@@ -1633,6 +1658,145 @@ app.post("/api/upload-hero", upload.single("file"), async (req, res) => {
     return res.json({ ok: true, url: publicUrl })
   } catch (err) {
     console.error("/api/upload-hero error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* ── Upload gallery photo (up to 5 per mover) ──────────────────────────────
+   Replaces the old "email support to add gallery photos" flow. Uploads the
+   image straight to Supabase storage (same bucket as logo/hero) and appends
+   the resulting URL to movers.gallery_urls, a JSON array of up to 5 URLs.
+
+   Requires a `gallery_urls` text column on the `movers` table:
+     alter table movers add column if not exists gallery_urls text;
+   (Stored as a JSON string, same pattern used for business_hours above —
+   works with a plain text column, no jsonb migration required.) ── */
+app.post("/api/upload-gallery-photo", upload.single("file"), async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body.email)
+    const file = req.file
+
+    if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
+    if (!file) return res.status(400).json({ ok: false, error: "Missing file" })
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from("movers")
+      .select("gallery_urls")
+      .ilike("email", email)
+      .maybeSingle()
+
+    if (fetchErr) {
+      return res.status(500).json({ ok: false, error: "Failed to load listing" })
+    }
+    if (!existing) {
+      return res.status(404).json({ ok: false, error: "Mover listing not found" })
+    }
+
+    const currentUrls = parseGalleryUrls(existing)
+
+    if (currentUrls.length >= 5) {
+      return res.status(400).json({
+        ok: false,
+        error: "You can only have up to 5 gallery photos. Delete one first.",
+      })
+    }
+
+    const ext = (file.originalname || "gallery.jpg").split(".").pop()
+    const safeEmail = email.replace(/[^a-zA-Z0-9@._-]/g, "_")
+    const filePath = `${safeEmail}/${Date.now()}-gallery.${ext}`
+
+    const { error: uploadError } = await supabase.storage
+      .from(LOGO_BUCKET)
+      .upload(filePath, file.buffer, {
+        contentType: file.mimetype || "image/jpeg",
+        upsert: false,
+      })
+
+    if (uploadError) {
+      return res.status(500).json({ ok: false, error: "Failed to upload photo" })
+    }
+
+    const { data: { publicUrl } } = supabase.storage.from(LOGO_BUCKET).getPublicUrl(filePath)
+    if (!publicUrl) {
+      return res.status(500).json({ ok: false, error: "Could not get public URL" })
+    }
+
+    const updatedUrls = [...currentUrls, publicUrl]
+
+    const { error: updateError } = await supabase
+      .from("movers")
+      .update({ gallery_urls: JSON.stringify(updatedUrls) })
+      .ilike("email", email)
+
+    if (updateError) {
+      console.error("upload-gallery-photo update error:", updateError)
+      return res.status(500).json({ ok: false, error: "Photo uploaded but failed to save to listing" })
+    }
+
+    console.log("✅ Gallery photo added:", email, publicUrl)
+    return res.json({ ok: true, url: publicUrl, gallery: updatedUrls })
+  } catch (err) {
+    console.error("/api/upload-gallery-photo error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* ── Delete a gallery photo ──
+   Removes a URL from movers.gallery_urls and best-effort deletes the
+   underlying file from storage. Returns the updated gallery array so the
+   dashboard can update in place without a full reload. ── */
+app.post("/api/delete-gallery-photo", async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body?.email)
+    const { url } = req.body || {}
+    if (!email || !url) {
+      return res.status(400).json({ ok: false, error: "Missing email or url" })
+    }
+
+    const { data: existing, error: fetchErr } = await supabase
+      .from("movers")
+      .select("gallery_urls")
+      .ilike("email", email)
+      .maybeSingle()
+
+    if (fetchErr) {
+      return res.status(500).json({ ok: false, error: "Failed to load listing" })
+    }
+    if (!existing) {
+      return res.status(404).json({ ok: false, error: "Mover listing not found" })
+    }
+
+    const currentUrls = parseGalleryUrls(existing)
+    const updatedUrls = currentUrls.filter((u) => u !== url)
+
+    const { error: updateError } = await supabase
+      .from("movers")
+      .update({ gallery_urls: JSON.stringify(updatedUrls) })
+      .ilike("email", email)
+
+    if (updateError) {
+      console.error("delete-gallery-photo update error:", updateError)
+      return res.status(500).json({ ok: false, error: "Failed to delete photo" })
+    }
+
+    // Best-effort: also remove the underlying file from storage. Never
+    // fails the request if this doesn't work — the DB is the source of
+    // truth for what the dashboard/listing show.
+    try {
+      const marker = `/${LOGO_BUCKET}/`
+      const idx = url.indexOf(marker)
+      if (idx !== -1) {
+        const storagePath = url.slice(idx + marker.length)
+        await supabase.storage.from(LOGO_BUCKET).remove([storagePath])
+      }
+    } catch (removeErr) {
+      console.warn("Gallery storage file removal failed (non-fatal):", removeErr?.message)
+    }
+
+    console.log("✅ Gallery photo deleted:", email, url)
+    return res.json({ ok: true, gallery: updatedUrls })
+  } catch (err) {
+    console.error("/api/delete-gallery-photo error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
   }
 })
