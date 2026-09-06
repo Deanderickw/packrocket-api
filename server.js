@@ -1428,7 +1428,7 @@ app.get("/api/reviews/:moverId", async (req, res) => {
 
     const { data, error } = await supabase
       .from("reviews")
-      .select("id, customer_id, customer_name, rating, comment, created_at")
+      .select("id, customer_id, customer_name, rating, comment, created_at, helpful_count")
       .eq("mover_id", moverId)
       .order("created_at", { ascending: false })
       .limit(50)
@@ -1456,6 +1456,65 @@ app.get("/api/reviews/:moverId", async (req, res) => {
     return res.json({ ok: true, reviews: reviewsWithAvatars, averageRating: parseFloat(avg.toFixed(1)), totalReviews: data?.length || 0 })
   } catch (err) {
     console.error("/api/reviews/:moverId error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* -------------------- Toggle "helpful" on a review --------------------
+   Requires a helpful_count column on reviews (run once in Supabase):
+
+     alter table reviews
+     add column if not exists helpful_count integer not null default 0;
+
+   Design notes:
+   - There's no login required to tap "Helpful" on a review — movers'
+     profile pages are public — so this doesn't try to enforce a strict
+     one-vote-per-person server side (that would need an account for
+     every visitor, which isn't how this app treats anonymous customers
+     elsewhere either — see /api/leads, /api/message).
+   - Instead, the frontend remembers "have I voted on this review" in
+     localStorage (scoped to that mover) and always tells the server
+     which DIRECTION to move the count (`voted: true` to add one,
+     `voted: false` to remove one), so a refresh + re-tap toggles it
+     back off instead of double-counting.
+   - If this ever needs to be abuse-resistant, the next step would be a
+     `review_helpful_votes` join table keyed to a customer_id or a
+     server-issued anonymous device id, enforced with a unique
+     constraint — happy to build that out later if needed.
+   ------------------------------------------------------------------- */
+app.post("/api/reviews/:id/helpful", async (req, res) => {
+  try {
+    const { id } = req.params
+    const { voted } = req.body || {}
+
+    const { data: review, error: fetchErr } = await supabase
+      .from("reviews")
+      .select("id, helpful_count")
+      .eq("id", id)
+      .maybeSingle()
+
+    if (fetchErr) {
+      return res.status(500).json({ ok: false, error: "Failed to look up review" })
+    }
+    if (!review) {
+      return res.status(404).json({ ok: false, error: "Review not found" })
+    }
+
+    const current = review.helpful_count || 0
+    const next = Math.max(0, voted ? current + 1 : current - 1)
+
+    const { error: updateErr } = await supabase
+      .from("reviews")
+      .update({ helpful_count: next })
+      .eq("id", id)
+
+    if (updateErr) {
+      return res.status(500).json({ ok: false, error: "Failed to update helpful count" })
+    }
+
+    return res.json({ ok: true, helpfulCount: next })
+  } catch (err) {
+    console.error("/api/reviews/:id/helpful error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
   }
 })
