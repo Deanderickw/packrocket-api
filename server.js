@@ -741,12 +741,16 @@ app.post("/api/leads", async (req, res) => {
     const cleanPhotoUrls = Array.isArray(photoUrls)
       ? photoUrls.filter(Boolean).slice(0, 8)
       : []
+    const baseUrl = process.env.PUBLIC_URL || "https://packrocket.co"
+    const dashboardUrl = `${baseUrl}/dashboard?email=${encodeURIComponent(moverEmail)}`
+    // Phone/email are intentionally left out of this email — a mover
+    // has to open PackRocket and confirm or decline the request before
+    // contact info is revealed, which is also what unlocks the Call/
+    // Message buttons in the dashboard itself.
     const text =
       `New PackRocket Move Request\n\n` +
       `Mover: ${moverDisplayName}\n` +
       `Customer: ${customerName}\n` +
-      `Phone: ${customerPhone}\n` +
-      (customerEmail ? `Email: ${customerEmail}\n` : "") +
       `Move Date: ${moveDate}\n` +
       (preferredTime ? `Preferred Time: ${preferredTime}\n` : "") +
       (pickupAddress ? `Pickup: ${pickupAddress}\n` : "") +
@@ -757,7 +761,8 @@ app.post("/api/leads", async (req, res) => {
         ? `Photos (${cleanPhotoUrls.length}): ${cleanPhotoUrls.join(", ")}\n`
         : "") +
       (leadId ? `\nLead ID: ${leadId}\n` : "") +
-      `\nReply to this customer any time from your PackRocket dashboard — Messages tab.\n`
+      `\nGo to PackRocket to confirm or decline this request: ${dashboardUrl}\n` +
+      `Once you confirm, you'll be able to call or message the customer directly.\n`
 
     // HTML version so photo thumbnails actually render inline for movers
     // reading the email, instead of just a list of raw URLs.
@@ -800,8 +805,6 @@ app.post("/api/leads", async (req, res) => {
           <tr>
             <td style="padding:20px 32px 0;">
               <div style="border:1px solid #E5E7EB;border-radius:14px;padding:16px 18px;font-size:13.5px;line-height:1.8;color:#374151;">
-                <div><strong>Phone:</strong> ${customerPhone}</div>
-                ${customerEmail ? `<div><strong>Email:</strong> ${customerEmail}</div>` : ""}
                 ${pickupAddress ? `<div><strong>Pickup:</strong> ${pickupAddress}</div>` : ""}
                 ${dropoffAddress ? `<div><strong>Dropoff:</strong> ${dropoffAddress}</div>` : ""}
                 ${homeSize ? `<div><strong>Home Size:</strong> ${homeSize}</div>` : ""}
@@ -811,9 +814,22 @@ app.post("/api/leads", async (req, res) => {
           </tr>
           ${photoThumbsHtml}
           <tr>
+            <td style="padding:20px 32px 0;">
+              <div style="background:#F0F9F4;border:1px solid #CFE8DB;border-radius:14px;padding:16px 18px;">
+                <p style="margin:0 0 14px;font-size:13.5px;line-height:1.6;color:#1F8052;">
+                  Confirm or decline this request in PackRocket. Once you confirm, you'll be able to call or message ${customerName} directly — their contact info unlocks right there in the app.
+                </p>
+                <a href="${dashboardUrl}"
+                   style="display:inline-block;background:#1F8052;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:12px 24px;border-radius:10px;">
+                  Confirm or Decline →
+                </a>
+              </div>
+            </td>
+          </tr>
+          <tr>
             <td style="padding:24px 32px 32px;">
               <p style="margin:0;font-size:12.5px;color:#9CA3AF;line-height:1.6;">
-                Reply to this customer any time from your PackRocket dashboard — Messages tab.
+                – The PackRocket Team
               </p>
             </td>
           </tr>
@@ -1210,12 +1226,30 @@ app.get("/api/messages", async (req, res) => {
 
     if (!profile?.id) return res.json({ ok: true, messages: [] })
 
-    const { data: leads, error } = await supabase
+    let { data: leads, error } = await supabase
       .from("leads")
       .select("id, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at")
       .eq("mover_id", profile.id)
       .order("created_at", { ascending: false })
       .limit(50)
+
+    if (error) {
+      // Most likely cause: the photo_urls / preferred_time columns
+      // haven't been added to the leads table yet (see the migration
+      // note above /api/upload-request-photo). Rather than silently
+      // returning an empty list — which would hide every request, not
+      // just photos — fall back to the old column set so the rest of
+      // the dashboard keeps working while that migration is pending.
+      console.error("/api/messages leads query error (retrying without photo_urls/preferred_time):", error.message)
+      const fallback = await supabase
+        .from("leads")
+        .select("id, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, sent_at, created_at")
+        .eq("mover_id", profile.id)
+        .order("created_at", { ascending: false })
+        .limit(50)
+      leads = fallback.data
+      error = fallback.error
+    }
 
     if (error) return res.json({ ok: true, messages: [] })
 
