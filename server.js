@@ -615,6 +615,8 @@ app.post("/api/leads", async (req, res) => {
       dropoffAddress,
       homeSize,
       notes,
+      photoUrls,
+      preferredTime,
     } = req.body || {}
 
     if (!moverId || !customerName || !customerPhone || !moveDate) {
@@ -708,6 +710,10 @@ app.post("/api/leads", async (req, res) => {
           dropoff_address: dropoffAddress || null,
           home_size: homeSize || null,
           notes: notes || null,
+          photo_urls: JSON.stringify(
+            Array.isArray(photoUrls) ? photoUrls.filter(Boolean) : []
+          ),
+          preferred_time: preferredTime || null,
           sent_status: "pending",
         }])
         .select("id")
@@ -732,6 +738,9 @@ app.post("/api/leads", async (req, res) => {
     }
 
     const subject = `New PackRocket Move Request — ${customerName} (${moveDate})`
+    const cleanPhotoUrls = Array.isArray(photoUrls)
+      ? photoUrls.filter(Boolean).slice(0, 8)
+      : []
     const text =
       `New PackRocket Move Request\n\n` +
       `Mover: ${moverDisplayName}\n` +
@@ -739,12 +748,81 @@ app.post("/api/leads", async (req, res) => {
       `Phone: ${customerPhone}\n` +
       (customerEmail ? `Email: ${customerEmail}\n` : "") +
       `Move Date: ${moveDate}\n` +
+      (preferredTime ? `Preferred Time: ${preferredTime}\n` : "") +
       (pickupAddress ? `Pickup: ${pickupAddress}\n` : "") +
       (dropoffAddress ? `Dropoff: ${dropoffAddress}\n` : "") +
       (homeSize ? `Home Size: ${homeSize}\n` : "") +
       (notes ? `Notes: ${notes}\n` : "") +
+      (cleanPhotoUrls.length
+        ? `Photos (${cleanPhotoUrls.length}): ${cleanPhotoUrls.join(", ")}\n`
+        : "") +
       (leadId ? `\nLead ID: ${leadId}\n` : "") +
       `\nReply to this customer any time from your PackRocket dashboard — Messages tab.\n`
+
+    // HTML version so photo thumbnails actually render inline for movers
+    // reading the email, instead of just a list of raw URLs.
+    const photoThumbsHtml = cleanPhotoUrls.length
+      ? `<tr><td style="padding:16px 32px 0;">
+           <div style="font-size:13px;font-weight:600;color:#111827;margin-bottom:8px;">
+             Photos (${cleanPhotoUrls.length})
+           </div>
+           <table role="presentation" cellpadding="0" cellspacing="0"><tr>
+             ${cleanPhotoUrls
+               .map(
+                 (url) =>
+                   `<td style="padding-right:8px;"><img src="${url}" width="80" height="80" style="width:80px;height:80px;object-fit:cover;border-radius:10px;border:1px solid #E5E7EB;" /></td>`
+               )
+               .join("")}
+           </tr></table>
+         </td></tr>`
+      : ""
+
+    const html = `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:0;background:#F7F8FA;font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F7F8FA;padding:32px 0;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border-radius:20px;overflow:hidden;border:1px solid #E5E7EB;">
+          <tr>
+            <td style="padding:28px 32px 0;">
+              <div style="font-size:19px;font-weight:600;color:#1F8052;">PackRocket</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 32px 0;">
+              <h1 style="margin:0;font-size:20px;font-weight:600;color:#111827;">New Move Request</h1>
+              <p style="margin:8px 0 0;font-size:14px;color:#6B7280;">${customerName} • ${moveDate}${preferredTime ? ` • ${preferredTime}` : ""}</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:20px 32px 0;">
+              <div style="border:1px solid #E5E7EB;border-radius:14px;padding:16px 18px;font-size:13.5px;line-height:1.8;color:#374151;">
+                <div><strong>Phone:</strong> ${customerPhone}</div>
+                ${customerEmail ? `<div><strong>Email:</strong> ${customerEmail}</div>` : ""}
+                ${pickupAddress ? `<div><strong>Pickup:</strong> ${pickupAddress}</div>` : ""}
+                ${dropoffAddress ? `<div><strong>Dropoff:</strong> ${dropoffAddress}</div>` : ""}
+                ${homeSize ? `<div><strong>Home Size:</strong> ${homeSize}</div>` : ""}
+                ${notes ? `<div><strong>Notes:</strong> ${notes}</div>` : ""}
+              </div>
+            </td>
+          </tr>
+          ${photoThumbsHtml}
+          <tr>
+            <td style="padding:24px 32px 32px;">
+              <p style="margin:0;font-size:12.5px;color:#9CA3AF;line-height:1.6;">
+                Reply to this customer any time from your PackRocket dashboard — Messages tab.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`
 
     const emailResult = await resend.emails.send({
       from: "PackRocket Leads <leads@packrocket.co>",
@@ -752,6 +830,7 @@ app.post("/api/leads", async (req, res) => {
       bcc: process.env.LEADS_BCC_EMAIL ? [process.env.LEADS_BCC_EMAIL] : undefined,
       subject,
       text,
+      html,
     })
 
     if (leadId) {
@@ -1133,7 +1212,7 @@ app.get("/api/messages", async (req, res) => {
 
     const { data: leads, error } = await supabase
       .from("leads")
-      .select("id, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, sent_at, created_at")
+      .select("id, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at")
       .eq("mover_id", profile.id)
       .order("created_at", { ascending: false })
       .limit(50)
@@ -1161,13 +1240,23 @@ app.get("/api/messages", async (req, res) => {
       }
     }
 
-    const withThread = (leads || []).map((l) => ({
-      ...l,
-      lastMessage: lastByLead[l.id]
-        ? { body: lastByLead[l.id].body, senderType: lastByLead[l.id].sender_type, createdAt: lastByLead[l.id].created_at }
-        : null,
-      unreadCount: unreadByLead[l.id] || 0,
-    }))
+    const withThread = (leads || []).map((l) => {
+      let photoUrls = []
+      try {
+        photoUrls = l.photo_urls ? JSON.parse(l.photo_urls) : []
+        if (!Array.isArray(photoUrls)) photoUrls = []
+      } catch {
+        photoUrls = []
+      }
+      return {
+        ...l,
+        photo_urls: photoUrls,
+        lastMessage: lastByLead[l.id]
+          ? { body: lastByLead[l.id].body, senderType: lastByLead[l.id].sender_type, createdAt: lastByLead[l.id].created_at }
+          : null,
+        unreadCount: unreadByLead[l.id] || 0,
+      }
+    })
 
     return res.json({ ok: true, messages: withThread })
   } catch (err) {
@@ -1428,7 +1517,7 @@ app.get("/api/reviews/:moverId", async (req, res) => {
 
     const { data, error } = await supabase
       .from("reviews")
-      .select("id, customer_id, customer_name, rating, comment, created_at, helpful_count")
+      .select("id, customer_id, customer_name, rating, comment, created_at")
       .eq("mover_id", moverId)
       .order("created_at", { ascending: false })
       .limit(50)
@@ -1456,65 +1545,6 @@ app.get("/api/reviews/:moverId", async (req, res) => {
     return res.json({ ok: true, reviews: reviewsWithAvatars, averageRating: parseFloat(avg.toFixed(1)), totalReviews: data?.length || 0 })
   } catch (err) {
     console.error("/api/reviews/:moverId error:", err)
-    return res.status(500).json({ ok: false, error: "Server error" })
-  }
-})
-
-/* -------------------- Toggle "helpful" on a review --------------------
-   Requires a helpful_count column on reviews (run once in Supabase):
-
-     alter table reviews
-     add column if not exists helpful_count integer not null default 0;
-
-   Design notes:
-   - There's no login required to tap "Helpful" on a review — movers'
-     profile pages are public — so this doesn't try to enforce a strict
-     one-vote-per-person server side (that would need an account for
-     every visitor, which isn't how this app treats anonymous customers
-     elsewhere either — see /api/leads, /api/message).
-   - Instead, the frontend remembers "have I voted on this review" in
-     localStorage (scoped to that mover) and always tells the server
-     which DIRECTION to move the count (`voted: true` to add one,
-     `voted: false` to remove one), so a refresh + re-tap toggles it
-     back off instead of double-counting.
-   - If this ever needs to be abuse-resistant, the next step would be a
-     `review_helpful_votes` join table keyed to a customer_id or a
-     server-issued anonymous device id, enforced with a unique
-     constraint — happy to build that out later if needed.
-   ------------------------------------------------------------------- */
-app.post("/api/reviews/:id/helpful", async (req, res) => {
-  try {
-    const { id } = req.params
-    const { voted } = req.body || {}
-
-    const { data: review, error: fetchErr } = await supabase
-      .from("reviews")
-      .select("id, helpful_count")
-      .eq("id", id)
-      .maybeSingle()
-
-    if (fetchErr) {
-      return res.status(500).json({ ok: false, error: "Failed to look up review" })
-    }
-    if (!review) {
-      return res.status(404).json({ ok: false, error: "Review not found" })
-    }
-
-    const current = review.helpful_count || 0
-    const next = Math.max(0, voted ? current + 1 : current - 1)
-
-    const { error: updateErr } = await supabase
-      .from("reviews")
-      .update({ helpful_count: next })
-      .eq("id", id)
-
-    if (updateErr) {
-      return res.status(500).json({ ok: false, error: "Failed to update helpful count" })
-    }
-
-    return res.json({ ok: true, helpfulCount: next })
-  } catch (err) {
-    console.error("/api/reviews/:id/helpful error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
   }
 })
@@ -1717,6 +1747,56 @@ app.post("/api/upload-hero", upload.single("file"), async (req, res) => {
     return res.json({ ok: true, url: publicUrl })
   } catch (err) {
     console.error("/api/upload-hero error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* ── Upload a move-request photo (customer-facing booking form) ────────────
+   Called once per photo the customer attaches to a move request, BEFORE
+   the request itself is submitted — there's no lead row yet at that
+   point, so this just uploads the file to storage and hands back a
+   public URL. The booking form collects these URLs client-side and
+   sends the finished array as `photoUrls` in the POST /api/leads body,
+   which is what actually attaches them to the lead (see photo_urls
+   handling there) and includes thumbnails in the mover's notification
+   email.
+
+   Requires a `photo_urls` text column on the `leads` table:
+     alter table leads add column if not exists photo_urls text;
+     alter table leads add column if not exists preferred_time text;
+   (Stored as a JSON string, same pattern as movers.gallery_urls.) ── */
+app.post("/api/upload-request-photo", upload.single("file"), async (req, res) => {
+  try {
+    const file = req.file
+    if (!file) return res.status(400).json({ ok: false, error: "Missing file" })
+    if (file.size > 15 * 1024 * 1024) {
+      return res.status(400).json({ ok: false, error: "Photo too large. Max 15MB." })
+    }
+
+    const ext = (file.originalname || "photo.jpg").split(".").pop()
+    const rand = Math.random().toString(36).slice(2, 8)
+    const filePath = `request-photos/${Date.now()}-${rand}.${ext}`
+
+    const { error: uploadError } = await supabase.storage
+      .from(LOGO_BUCKET)
+      .upload(filePath, file.buffer, {
+        contentType: file.mimetype || "image/jpeg",
+        upsert: false,
+      })
+
+    if (uploadError) {
+      console.error("upload-request-photo error:", uploadError)
+      return res.status(500).json({ ok: false, error: "Failed to upload photo" })
+    }
+
+    const { data: { publicUrl } } = supabase.storage.from(LOGO_BUCKET).getPublicUrl(filePath)
+    if (!publicUrl) {
+      return res.status(500).json({ ok: false, error: "Could not get public URL" })
+    }
+
+    return res.json({ ok: true, url: publicUrl })
+  } catch (err) {
+    console.error("/api/upload-request-photo error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
   }
 })
