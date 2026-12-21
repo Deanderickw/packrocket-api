@@ -3041,6 +3041,58 @@ function mapCustomerToPublic(row) {
 }
 
 /* ── Customer signup ── */
+/* ---------- SIGN IN WITH APPLE OR GOOGLE (app) ----------
+   The app signs in with Apple or Google through Supabase Auth and sends the
+   Supabase access token here. This makes sure the matching customer or mover
+   account exists. A new mover gets { needsDetails: true } until the app sends
+   business name, phone and ZIP. */
+app.post("/api/session/social", async (req, res) => {
+  try {
+    const token = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "")
+    if (!token) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data: who, error: whoErr } = await supabase.auth.getUser(token)
+    const user = who?.user
+    if (whoErr || !user?.email) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+
+    const email = normalizeEmail(user.email)
+    const role = req.body?.role === "mover" ? "mover" : "customer"
+    const meta = user.user_metadata || {}
+    const fullName = String(req.body?.fullName || meta.full_name || meta.name || "").trim().slice(0, 120)
+
+    const { data: profile } = await supabase.from("profiles").select("id, email, full_name, business_name").eq("email", email).maybeSingle()
+    const { data: customer } = await supabase.from("customers").select("*").eq("email", email).maybeSingle()
+
+    if (role === "customer") {
+      if (customer) return res.json({ ok: true, role, email, name: customer.full_name || fullName })
+      if (profile) return res.status(400).json({ ok: false, code: "EMAIL_IS_MOVER", error: "This account is set up as a mover. Use \u201cI'm a mover\u201d to sign in." })
+      const { error } = await supabase.from("customers").insert([{ id: user.id, email, full_name: fullName }])
+      if (error) return res.status(400).json({ ok: false, code: "PROFILE_UPSERT_FAILED", error: "We couldn't finish setting up your account. Please try again." })
+      return res.json({ ok: true, role, email, name: fullName, created: true })
+    }
+
+    if (profile) return res.json({ ok: true, role, email, name: profile.business_name || profile.full_name || fullName })
+    if (customer) return res.status(400).json({ ok: false, code: "EMAIL_IS_CUSTOMER", error: "This account is set up for moving, not as a mover. Use a different Apple or Google account for your business." })
+
+    const businessName = String(req.body?.businessName || "").trim().slice(0, 120)
+    const phoneE164 = String(req.body?.phoneE164 || "").trim()
+    const zipCode = String(req.body?.zipCode || "").trim()
+    if (!businessName || !/^\+1\d{10}$/.test(phoneE164) || !/^\d{5}$/.test(zipCode)) {
+      return res.json({ ok: true, role, email, name: fullName, needsDetails: true })
+    }
+    const { error: upsertErr } = await supabase.from("profiles").upsert({
+      id: user.id, email, full_name: fullName, business_name: businessName, phone_e164: phoneE164, zip: zipCode,
+      sms_opt_in: false, plan: "Free", status: "active", approval_status: "pending",
+    }, { onConflict: "id" })
+    if (upsertErr) return res.status(400).json({ ok: false, code: "PROFILE_UPSERT_FAILED", error: "We couldn't finish setting up your account. Please try again." })
+    const { data: saved } = await supabase.from("profiles").select("*").eq("id", user.id).maybeSingle()
+    if (saved) await upsertSupabaseMoverFromProfile(saved).catch((e) => console.error("Movers sync on social signup failed:", e))
+    return res.json({ ok: true, role, email, name: businessName, created: true })
+  } catch (err) {
+    console.error("/api/session/social error:", err)
+    return res.status(500).json({ ok: false, error: "Something went wrong. Please try again." })
+  }
+})
+
 app.post("/api/customer/signup", async (req, res) => {
   try {
     const { fullName, email, password } = req.body || {}
