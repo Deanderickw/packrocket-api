@@ -540,6 +540,7 @@ const PROTECTED_ROUTES = [
   /^\/api\/customer\/(me|update-profile|avatar|delete-account|saved-movers|moves|messages|reviews|mover-view|recently-viewed)$/,
   /^\/api\/reviews\/[^/]+\/update$/,
   /^\/api\/leads\/[^/]+\/(offer|decline|book|cancel)$/,
+  /^\/api\/mover\/delete-account$/,
 ]
 
 async function signedInEmail(req) {
@@ -1670,6 +1671,25 @@ app.post("/api/leads/:id/cancel", async (req, res) => {
     return res.json({ ok: true, status: "cancelled" })
   } catch (err) {
     console.error("/api/leads/:id/cancel error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* Mover deletes their account from the app (Apple requires in-app deletion).
+   Removes the public listing and the sign-in; the profile row goes with the
+   sign-in. Past requests stay so customers keep their history. */
+app.post("/api/mover/delete-account", async (req, res) => {
+  try {
+    const email = normalizeEmail(req.authEmail || req.body?.email || "")
+    if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
+    const { data: profile } = await supabase.from("profiles").select("id").eq("email", email).maybeSingle()
+    if (!profile?.id) return res.status(404).json({ ok: false, error: "Account not found" })
+    await supabase.from("movers").delete().ilike("email", email)
+    const { error } = await supabase.auth.admin.deleteUser(profile.id)
+    if (error) return res.status(500).json({ ok: false, error: "Couldn't delete the account. Email support@packrocket.co." })
+    return res.json({ ok: true })
+  } catch (err) {
+    console.error("/api/mover/delete-account error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
   }
 })
