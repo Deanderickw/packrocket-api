@@ -390,6 +390,13 @@ const PRICE_IDS = {
   Enterprise: process.env.STRIPE_PRICE_ENTERPRISE,
 }
 
+
+// "2027-01-16" -> "Saturday, January 16" for messages people read.
+function prettyMoveDate(d) {
+  const t = new Date(`${d}T12:00:00Z`)
+  return isNaN(t) ? String(d || "") : t.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", timeZone: "UTC" })
+}
+
 /* ------------------------- CORS ------------------------- */
 
 app.use(
@@ -1644,7 +1651,7 @@ app.post("/api/leads/:id/book", async (req, res) => {
     const { error } = await supabase.from("leads").update({ status: "booked", booked_at: new Date().toISOString(), decided_at: new Date().toISOString(), booking_fee_cents: 0 }).eq("id", lead.id)
     if (error) return res.status(500).json({ ok: false, error: "Couldn't book" })
     try {
-      await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I booked you for ${lead.move_date}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }])
+      await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I booked you for ${prettyMoveDate(lead.move_date)}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }])
     } catch {}
     await notify(moverEmail, `Booked: ${lead.customer_name} on ${lead.move_date}`,
       `${lead.customer_name} booked ${moverName} for ${lead.move_date} at ${usd(lead.offer_total)}.\n\n` +
