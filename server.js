@@ -509,6 +509,76 @@ app.post(
 /* --------------------- JSON middleware ------------------ */
 
 app.use(express.json())
+
+/* -------------------- Sign-in check --------------------
+   Account routes used to trust the email in the request, so anyone who
+   knew an email could act as that person. They now check the Supabase
+   sign-in token sent as "Authorization: Bearer <accessToken>".
+
+   REQUIRE_AUTH controls the rollout:
+     unset/false  warn in the logs only, so the website keeps working
+                  while it is updated to send the token
+     "true"       reject requests without a valid token (401) or whose
+                  email belongs to someone else (403)
+   ------------------------------------------------------- */
+const REQUIRE_AUTH = process.env.REQUIRE_AUTH === "true"
+const PROTECTED_ROUTES = [
+  /^\/api\/update-(password|email|listing|profile)$/,
+  /^\/api\/mover-dashboard$/,
+  /^\/api\/messages$/,
+  /^\/api\/upload-(logo|hero|gallery-photo)$/,
+  /^\/api\/delete-gallery-photo$/,
+  /^\/api\/stripe\/(manage-billing|cancel-subscription)$/,
+  /^\/api\/customer\/(me|update-profile|avatar|delete-account|saved-movers|moves|messages|reviews|mover-view|recently-viewed)$/,
+  /^\/api\/reviews\/[^/]+\/update$/,
+]
+
+async function signedInEmail(req) {
+  const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)
+  if (!m) return null
+  const { data, error } = await supabase.auth.getUser(m[1])
+  if (error || !data?.user?.email) return null
+  return normalizeEmail(data.user.email)
+}
+
+app.use(async (req, res, next) => {
+  if (!PROTECTED_ROUTES.some((r) => r.test(req.path))) return next()
+  req.authChecked = true
+  try { req.authEmail = await signedInEmail(req) } catch { req.authEmail = null }
+  if (!req.authEmail) {
+    if (REQUIRE_AUTH) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    console.warn(`[auth] no valid sign-in token: ${req.method} ${req.path}`)
+  }
+  next()
+})
+
+// Checks the email the request names against the signed-in account.
+// Runs for JSON requests here, and again after multer on upload routes,
+// because uploaded forms are only read once multer has run.
+function matchSignedInEmail(req, res, next) {
+  if (!req.authChecked || !req.authEmail) return next()
+  const claimed = normalizeEmail((req.body && req.body.email) || req.query.email || "")
+  if (claimed && claimed !== req.authEmail) {
+    if (REQUIRE_AUTH) return res.status(403).json({ ok: false, code: "WRONG_ACCOUNT", error: "That belongs to a different account." })
+    console.warn(`[auth] email does not match sign-in: ${req.method} ${req.path}`)
+  }
+  next()
+}
+app.use(matchSignedInEmail)
+
+/* Exchange a refresh token for a new access token (they expire after an hour). */
+app.post("/api/session/refresh", async (req, res) => {
+  try {
+    const { refreshToken } = req.body || {}
+    if (!refreshToken) return res.status(400).json({ ok: false, error: "Missing refreshToken" })
+    const { data, error } = await getSupabaseAuth().auth.refreshSession({ refresh_token: refreshToken })
+    if (error || !data?.session) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    return res.json({ ok: true, accessToken: data.session.access_token, refreshToken: data.session.refresh_token })
+  } catch (err) {
+    console.error("/api/session/refresh error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
 // Needed to parse the form-encoded body navigator.sendBeacon() sends for
 // view tracking (see /api/customer/mover-view) — sendBeacon with a JSON
 // Blob isn't a CORS-safelisted content type for cross-origin requests, so
@@ -672,28 +742,6 @@ app.post("/api/leads", async (req, res) => {
 
     if (!moverEmail) {
       return res.status(404).json({ ok: false, error: "Mover not found or missing email" })
-    }
-
-    // Free plan: 2 leads per calendar month
-    if (moverPlan === "Free" && supabaseMoverId) {
-      const now = new Date()
-      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString()
-      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1).toISOString()
-
-      const { count } = await supabase
-        .from("leads")
-        .select("id", { count: "exact", head: true })
-        .eq("mover_id", supabaseMoverId)
-        .gte("created_at", monthStart)
-        .lt("created_at", monthEnd)
-
-      if (count >= 1) {
-        return res.status(403).json({
-          ok: false,
-          code: "FREE_PLAN_LIMIT",
-          error: "This mover isn't available right now. Try contacting another mover.",
-        })
-      }
     }
 
     let leadId = null
@@ -1116,27 +1164,6 @@ app.post("/api/message", async (req, res) => {
     if (moverProfile) {
       messageMoverPlan = moverProfile.plan || "Free"
       messageSupabaseMoverId = moverProfile.id
-    }
-
-    if (messageMoverPlan === "Free" && messageSupabaseMoverId) {
-      const now = new Date()
-      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString()
-      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1).toISOString()
-
-      const { count } = await supabase
-        .from("leads")
-        .select("id", { count: "exact", head: true })
-        .eq("mover_id", messageSupabaseMoverId)
-        .gte("created_at", monthStart)
-        .lt("created_at", monthEnd)
-
-      if (count >= 1) {
-        return res.status(403).json({
-          ok: false,
-          code: "FREE_PLAN_LIMIT",
-          error: "This mover isn't available right now. Try contacting another mover.",
-        })
-      }
     }
 
     await resend.emails.send({
@@ -1704,7 +1731,7 @@ app.post("/api/reset-password", async (req, res) => {
 
 /* ---------------------------- Upload logo ---------------------------- */
 
-app.post("/api/upload-logo", upload.single("file"), async (req, res) => {
+app.post("/api/upload-logo", upload.single("file"), matchSignedInEmail, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email)
     const file = req.file
@@ -1747,7 +1774,7 @@ app.post("/api/upload-logo", upload.single("file"), async (req, res) => {
 
 /* ── Upload hero photo ── */
 
-app.post("/api/upload-hero", upload.single("file"), async (req, res) => {
+app.post("/api/upload-hero", upload.single("file"), matchSignedInEmail, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email)
     const file = req.file
@@ -1844,7 +1871,7 @@ app.post("/api/upload-request-photo", upload.single("file"), async (req, res) =>
      alter table movers add column if not exists gallery_urls text;
    (Stored as a JSON string, same pattern used for business_hours above —
    works with a plain text column, no jsonb migration required.) ── */
-app.post("/api/upload-gallery-photo", upload.single("file"), async (req, res) => {
+app.post("/api/upload-gallery-photo", upload.single("file"), matchSignedInEmail, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email)
     const file = req.file
@@ -2207,21 +2234,8 @@ app.get("/api/movers/:id/availability", async (req, res) => {
       }
     }
 
-    if (moverPlan !== "Free") return res.json({ ok: true, available: true })
-    if (!supabaseMoverId) return res.json({ ok: true, available: true })
-
-    const now = new Date()
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString()
-    const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1).toISOString()
-
-    const { count } = await supabase
-      .from("leads")
-      .select("id", { count: "exact", head: true })
-      .eq("mover_id", supabaseMoverId)
-      .gte("created_at", monthStart)
-      .lt("created_at", monthEnd)
-
-    return res.json({ ok: true, available: count < 1, plan: moverPlan })
+    // Movers join free with no monthly request limit, so every mover is available.
+    return res.json({ ok: true, available: true, plan: moverPlan })
   } catch (err) {
     console.error("/api/movers/:id/availability error:", err)
     return res.json({ ok: true, available: true })
@@ -2587,7 +2601,7 @@ app.post("/api/login", async (req, res) => {
       })
     }
 
-    return res.json({ ok: true, email: normalizedEmail, userId: data.user.id, accessToken: data.session?.access_token || "" })
+    return res.json({ ok: true, email: normalizedEmail, userId: data.user.id, accessToken: data.session?.access_token || "", refreshToken: data.session?.refresh_token || "" })
   } catch (err) {
     console.error("Login route error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
@@ -2706,18 +2720,6 @@ app.get("/api/route", async (req, res) => {
   }
 })
 
-/* ── Debug ── */
-
-app.get("/api/_debug", (_req, res) => {
-  res.json({
-    cwd: process.cwd(),
-    stripeKeyPrefix: (process.env.STRIPE_SECRET_KEY || "").slice(0, 8),
-    prices: PRICE_IDS,
-    supabaseConfigured: !!(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY),
-    logoBucket: LOGO_BUCKET,
-    airtable: "REMOVED — all data now in Supabase movers table",
-  })
-})
 /* ── Update account email ── */
 
 app.post("/api/update-email", async (req, res) => {
@@ -2917,7 +2919,7 @@ app.post("/api/customer/login", async (req, res) => {
       return res.status(400).json({ ok: false, error: "We couldn't find a customer account for this email." })
     }
 
-    return res.json({ ok: true, customer: mapCustomerToPublic(customerRow) })
+    return res.json({ ok: true, customer: mapCustomerToPublic(customerRow), accessToken: data.session?.access_token || "", refreshToken: data.session?.refresh_token || "" })
   } catch (err) {
     console.error("/api/customer/login error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
@@ -2976,7 +2978,7 @@ app.post("/api/customer/update-profile", async (req, res) => {
 })
 
 /* ── Upload customer avatar ── */
-app.post("/api/customer/avatar", upload.single("file"), async (req, res) => {
+app.post("/api/customer/avatar", upload.single("file"), matchSignedInEmail, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email)
     const file = req.file
