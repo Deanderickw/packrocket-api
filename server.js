@@ -548,8 +548,8 @@ const PROTECTED_ROUTES = [
   /^\/api\/delete-gallery-photo$/,
   /^\/api\/stripe\/(manage-billing|cancel-subscription)$/,
   /^\/api\/customer\/(me|update-profile|avatar|delete-account|saved-movers|moves|messages|reviews|mover-view|recently-viewed)$/,
-  /^\/api\/reviews\/[^/]+\/update$/,
-  /^\/api\/leads\/[^/]+\/(offer|decline|book|cancel)$/,
+  /^\/api\/reviews\/[^/]+\/(update|reply)$/,
+  /^\/api\/leads\/[^/]+\/(offer|decline|book|cancel|review)$/,
   /^\/api\/mover\/delete-account$/,
 ]
 
@@ -1326,6 +1326,7 @@ app.get("/api/messages", async (req, res) => {
       }
     }
 
+    const reviewByLead = await reviewsForLeads(leadIds)
     const withThread = (leads || []).map((l) => {
       let photoUrls = []
       try {
@@ -1341,6 +1342,7 @@ app.get("/api/messages", async (req, res) => {
           ? { body: lastByLead[l.id].body, senderType: lastByLead[l.id].sender_type, createdAt: lastByLead[l.id].created_at }
           : null,
         unreadCount: unreadByLead[l.id] || 0,
+        review: reviewByLead[l.id] || null,
       }
     })
 
@@ -1704,6 +1706,97 @@ app.post("/api/mover/delete-account", async (req, res) => {
   }
 })
 
+/* ---------- VERIFIED REVIEWS ----------
+   Only a customer whose booked move day has come can review that move,
+   once per move (they can edit it). The mover can answer it publicly. */
+const todayCT = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(new Date())
+const shortName = (n) => { const p = String(n || "").trim().split(/\s+/); return p[0] ? p[0] + (p[1] ? ` ${p[1][0].toUpperCase()}.` : "") : "Customer" }
+const reviewOut = (r) => r && ({ id: r.id, rating: r.rating, comment: r.comment || "", customerName: r.customer_name, createdAt: r.created_at, moveDate: r.move_date, verified: !!r.verified, moverReply: r.mover_reply || "", moverRepliedAt: r.mover_replied_at || null })
+async function reviewsForLeads(ids) {
+  if (!ids?.length) return {}
+  const { data } = await supabase.from("reviews").select("id, lead_id, rating, comment, customer_name, created_at, move_date, verified, mover_reply, mover_replied_at").in("lead_id", ids)
+  return Object.fromEntries((data || []).map((r) => [r.lead_id, reviewOut(r)]))
+}
+async function syncMoverRating(moverId) {
+  const { data } = await supabase.from("reviews").select("rating").eq("mover_id", moverId)
+  if (!data?.length) return
+  const avg = data.reduce((s, r) => s + r.rating, 0) / data.length
+  await supabase.from("movers").update({ rating: parseFloat(avg.toFixed(1)) }).eq("id", moverId)
+}
+
+app.post("/api/leads/:id/review", async (req, res) => {
+  try {
+    const ctx = await leadForActor(req, res, "customer")
+    if (!ctx) return
+    const { lead, moverEmail, moverName } = ctx
+    if (!["booked", "completed"].includes(lead.status)) return res.status(409).json({ ok: false, error: "You can review a mover after a booked move." })
+    if (!lead.move_date || lead.move_date > todayCT()) return res.status(409).json({ ok: false, error: "You can leave a review once your move day comes." })
+    const rating = Math.round(Number(req.body?.rating))
+    if (!(rating >= 1 && rating <= 5)) return res.status(400).json({ ok: false, error: "Pick 1 to 5 stars." })
+    const comment = String(req.body?.comment || "").replace(/[\u0000-\u0008\u000b-\u001f]/g, "").trim().slice(0, 1000)
+    const { data: listing } = await supabase.from("movers").select("id").ilike("email", normalizeEmail(moverEmail || "")).maybeSingle()
+    if (!listing?.id) return res.status(404).json({ ok: false, error: "This mover's profile is no longer on PackRocket." })
+    const { data: customer } = await supabase.from("customers").select("id, full_name").ilike("email", normalizeEmail(lead.customer_email)).maybeSingle()
+    const { data: existing } = await supabase.from("reviews").select("id").eq("lead_id", lead.id).maybeSingle()
+    const row = { rating, comment }
+    const { data: saved, error } = existing
+      ? await supabase.from("reviews").update(row).eq("id", existing.id).select("*").single()
+      : await supabase.from("reviews").insert([{ ...row, mover_id: listing.id, lead_id: lead.id, customer_id: customer?.id || null, customer_name: shortName(customer?.full_name || lead.customer_name), verified: true, move_date: lead.move_date, created_at: new Date().toISOString() }]).select("*").single()
+    if (error) return res.status(500).json({ ok: false, error: "We couldn't save your review. Try again." })
+    await syncMoverRating(listing.id).catch((e) => console.error("Rating sync failed:", e?.message))
+    if (!existing) await notify(moverEmail, `${shortName(lead.customer_name)} left you a ${rating}-star review`, `${shortName(lead.customer_name)} reviewed your move on ${prettyMoveDate(lead.move_date)}:\n\n${"★".repeat(rating)}${"☆".repeat(5 - rating)}\n${comment || "(no comment)"}\n\nYou can reply from the PackRocket app. Your reply shows under the review.`)
+    return res.json({ ok: true, review: reviewOut(saved) })
+  } catch (err) {
+    console.error("/api/leads/:id/review error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* The mover answers a review on their own listing. Shows publicly under it. */
+app.post("/api/reviews/:id/reply", async (req, res) => {
+  try {
+    const email = normalizeEmail(req.authEmail || req.body?.email || "")
+    const reply = String(req.body?.reply || "").replace(/[\u0000-\u0008\u000b-\u001f]/g, "").trim().slice(0, 600)
+    if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
+    const { data: review } = await supabase.from("reviews").select("id, mover_id").eq("id", req.params.id).maybeSingle()
+    if (!review) return res.status(404).json({ ok: false, error: "Review not found" })
+    const { data: listing } = await supabase.from("movers").select("id").ilike("email", email).maybeSingle()
+    if (!listing || String(listing.id) !== String(review.mover_id)) return res.status(403).json({ ok: false, error: "You can only reply to reviews of your own business." })
+    const { data: saved, error } = await supabase.from("reviews").update({ mover_reply: reply || null, mover_replied_at: reply ? new Date().toISOString() : null }).eq("id", review.id).select("*").single()
+    if (error) return res.status(500).json({ ok: false, error: "We couldn't save your reply. Try again." })
+    return res.json({ ok: true, review: reviewOut(saved) })
+  } catch (err) {
+    console.error("/api/reviews/:id/reply error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* The day after a booked move, email the customer once asking for a review. */
+async function sendReviewReminders() {
+  const today = todayCT(), since = new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10)
+  const { data: due } = await supabase.from("leads").select("id, mover_id, customer_name, customer_email, move_date")
+    .eq("status", "booked").lt("move_date", today).gte("move_date", since).is("review_reminded_at", null).limit(50)
+  if (!due?.length) return 0
+  const reviewed = await reviewsForLeads(due.map((l) => l.id))
+  let sent = 0
+  for (const l of due) {
+    await supabase.from("leads").update({ review_reminded_at: new Date().toISOString() }).eq("id", l.id)
+    if (reviewed[l.id] || !l.customer_email) continue
+    const ctx = await loadLeadWithContacts(l.id)
+    const name = ctx?.moverName || "your mover"
+    await notify(l.customer_email, `How did ${name} do?`, `Hi ${String(l.customer_name || "").split(" ")[0] || "there"},\n\nHope the move went well. How did ${name} do?\n\nOpen the PackRocket app, go to Moves, and tap your move to leave a star rating and a few words. It takes under a minute, and it helps other people pick a good crew.\n\n– The PackRocket Team`)
+    sent++
+  }
+  return sent
+}
+setTimeout(() => sendReviewReminders().catch((e) => console.error("Review reminders failed:", e?.message)), 60_000)
+setInterval(() => sendReviewReminders().catch((e) => console.error("Review reminders failed:", e?.message)), 60 * 60_000)
+// Lets an outside scheduler wake the server and send reminders: GET /api/cron/review-reminders?key=CRON_SECRET
+app.get("/api/cron/review-reminders", async (req, res) => {
+  if (!process.env.CRON_SECRET || req.query.key !== process.env.CRON_SECRET) return res.status(404).json({ ok: false })
+  try { return res.json({ ok: true, sent: await sendReviewReminders() }) } catch (e) { return res.status(500).json({ ok: false }) }
+})
+
 /* -------------------- Submit a review -------------------- */
 
 app.post("/api/reviews", async (req, res) => {
@@ -1767,7 +1860,7 @@ app.get("/api/reviews/:moverId", async (req, res) => {
 
     const { data, error } = await supabase
       .from("reviews")
-      .select("id, customer_id, customer_name, rating, comment, created_at")
+      .select("id, customer_id, customer_name, rating, comment, created_at, verified, move_date, mover_reply, mover_replied_at")
       .eq("mover_id", moverId)
       .order("created_at", { ascending: false })
       .limit(50)
@@ -3490,6 +3583,7 @@ async function fetchCustomerLeads(email) {
     }
   }
 
+  const reviewByLead = await reviewsForLeads(leadIds), today = todayCT()
   return leadsRows.map((l) => {
     const mover = profilesById[l.mover_id]
     const listing = mover?.email ? listingByEmail[String(mover.email).toLowerCase()] : null
@@ -3527,6 +3621,9 @@ async function fetchCustomerLeads(email) {
         ? { body: lastByLead[l.id].body, senderType: lastByLead[l.id].sender_type, createdAt: lastByLead[l.id].created_at }
         : null,
       unreadCount: unreadByLead[l.id] || 0,
+      review: reviewByLead[l.id] || null,
+      // A review opens once a booked move's day has come.
+      canReview: ["booked", "completed"].includes(l.status) && !!l.move_date && l.move_date <= today && !reviewByLead[l.id],
     }
   })
 }
