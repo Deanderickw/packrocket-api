@@ -2527,7 +2527,7 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
     }
     // Lettering on the mover's truck: one of the app's styles, and up to two short lines.
     if (truck_font !== undefined) {
-      if (truck_font && !["bold", "slab", "script", "tall", "retro", "logo"].includes(truck_font)) return res.status(400).json({ ok: false, error: "truck_font must be bold, slab, script, tall, retro or logo" })
+      if (truck_font && !["bold", "slab", "script", "tall", "retro", "logo", "crew"].includes(truck_font)) return res.status(400).json({ ok: false, error: "truck_font must be bold, slab, script, tall, retro, logo or crew" })
       updates.truck_font = truck_font || null
     }
     for (const [key, val] of [["truck_line1", truck_line1], ["truck_line2", truck_line2]]) {
