@@ -364,6 +364,9 @@ function mapMoverToAirtableShape(mover) {
       // "insured" = mover says they are insured, "on_request" = shares proof on request or on arrival.
       Insurance: mover.insurance_status || "",
       ["Truck Color"]: mover.truck_color || "",
+      ["Truck Font"]: mover.truck_font || "",
+      ["Truck Line 1"]: mover.truck_line1 || "",
+      ["Truck Line 2"]: mover.truck_line2 || "",
       _distanceMiles: mover._distanceMiles ?? null,
     },
   }
@@ -2471,6 +2474,9 @@ app.post("/api/update-listing", async (req, res) => {
      crew_size,
      insurance_status,
      truck_color,
+     truck_font,
+     truck_line1,
+     truck_line2,
    } = req.body || {}
 
     if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
@@ -2518,6 +2524,17 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
     if (truck_color !== undefined) {
       if (truck_color && !/^#[0-9a-fA-F]{6}$/.test(truck_color)) return res.status(400).json({ ok: false, error: "truck_color must look like #F2B632" })
       updates.truck_color = truck_color || null
+    }
+    // Lettering on the mover's truck: one of the app's styles, and up to two short lines.
+    if (truck_font !== undefined) {
+      if (truck_font && !["bold", "slab", "script", "tall", "retro"].includes(truck_font)) return res.status(400).json({ ok: false, error: "truck_font must be bold, slab, script, tall or retro" })
+      updates.truck_font = truck_font || null
+    }
+    for (const [key, val] of [["truck_line1", truck_line1], ["truck_line2", truck_line2]]) {
+      if (val === undefined) continue
+      const clean = String(val || "").replace(/[\u0000-\u001f]/g, "").trim()
+      if (clean.length > 14) return res.status(400).json({ ok: false, error: "Each line on the truck can be up to 14 characters." })
+      updates[key] = clean || null
     }
     let insuranceNowInsured = false
     if (insurance_status !== undefined) {
@@ -3447,7 +3464,7 @@ async function fetchCustomerLeads(email) {
   // email — join through that to get the listing-facing fields.
   const moverEmails = [...new Set((profileRows || []).map((m) => m.email).filter(Boolean))]
   const { data: listingRows } = moverEmails.length
-    ? await supabase.from("movers").select("id, name, email, hero_photo_url, verified, truck_color, insurance_status").in("email", moverEmails)
+    ? await supabase.from("movers").select("id, name, email, hero_photo_url, verified, truck_color, truck_font, truck_line1, truck_line2, insurance_status").in("email", moverEmails)
     : { data: [] }
   const listingByEmail = Object.fromEntries(
     (listingRows || []).map((m) => [String(m.email || "").toLowerCase(), m])
@@ -3487,6 +3504,9 @@ async function fetchCustomerLeads(email) {
       moverPhone: l.status === "booked" ? (mover?.phone_e164 || "") : "",
       listingId: listing?.id || null,
       truckColor: listing?.truck_color || "",
+      truckFont: listing?.truck_font || "",
+      truckLine1: listing?.truck_line1 || "",
+      truckLine2: listing?.truck_line2 || "",
       status: l.status || "sent",
       preferredTime: l.preferred_time || "",
       items: l.items || null,
