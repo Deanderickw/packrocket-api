@@ -356,6 +356,14 @@ function mapMoverToAirtableShape(mover) {
       ["Crew Label"]: crewLabels.label,
       ["Crew Sublabel"]: crewLabels.sublabel,
       service_radius_miles: mover.service_radius_miles,
+      // How the mover prices: "hourly", "start" (starting price) or "quote".
+      ["Pricing Type"]: mover.pricing_type || (mover.starting_price ? "start" : "quote"),
+      ["Hourly Rate"]: mover.hourly_rate ? Number(mover.hourly_rate) : undefined,
+      ["Crew Size"]: mover.crew_size ? Number(mover.crew_size) : undefined,
+      // The mover's own statement. PackRocket does not verify insurance:
+      // "insured" = mover says they are insured, "on_request" = shares proof on request or on arrival.
+      Insurance: mover.insurance_status || "",
+      ["Truck Color"]: mover.truck_color || "",
       _distanceMiles: mover._distanceMiles ?? null,
     },
   }
@@ -531,6 +539,7 @@ const PROTECTED_ROUTES = [
   /^\/api\/stripe\/(manage-billing|cancel-subscription)$/,
   /^\/api\/customer\/(me|update-profile|avatar|delete-account|saved-movers|moves|messages|reviews|mover-view|recently-viewed)$/,
   /^\/api\/reviews\/[^/]+\/update$/,
+  /^\/api\/leads\/[^/]+\/(offer|decline|book|cancel)$/,
 ]
 
 async function signedInEmail(req) {
@@ -687,6 +696,7 @@ app.post("/api/leads", async (req, res) => {
       notes,
       photoUrls,
       preferredTime,
+      items,
     } = req.body || {}
 
     if (!moverId || !customerName || !customerPhone || !moveDate) {
@@ -763,6 +773,10 @@ app.post("/api/leads", async (req, res) => {
           ),
           preferred_time: preferredTime || null,
           sent_status: "pending",
+          // The app's item list, e.g. { "sofa": 1, "box": 20 }. Only whole numbers 0-500 are kept.
+          items: items && typeof items === "object" && !Array.isArray(items)
+            ? Object.fromEntries(Object.entries(items).filter(([k, v]) => /^[a-z_]{1,30}$/.test(k) && Number.isInteger(v) && v >= 0 && v <= 500).slice(0, 60))
+            : null,
         }])
         .select("id")
         .single()
@@ -1255,7 +1269,7 @@ app.get("/api/messages", async (req, res) => {
 
     let { data: leads, error } = await supabase
       .from("leads")
-      .select("id, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at")
+      .select("id, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at")
       .eq("mover_id", profile.id)
       .order("created_at", { ascending: false })
       .limit(50)
@@ -1353,7 +1367,7 @@ app.get("/api/messages", async (req, res) => {
 async function loadLeadWithContacts(leadId) {
   const { data: lead } = await supabase
     .from("leads")
-    .select("id, mover_id, customer_name, customer_phone, customer_email, notes, move_date, created_at")
+    .select("id, mover_id, customer_name, customer_phone, customer_email, notes, move_date, created_at, status, offer_total, offer_pricing, offer_window")
     .eq("id", leadId)
     .maybeSingle()
   if (!lead) return null
@@ -1511,6 +1525,151 @@ app.post("/api/leads/:id/messages", async (req, res) => {
     return res.json({ ok: true, message: inserted })
   } catch (err) {
     console.error("/api/leads/:id/messages POST error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* ==========================================================================
+   OFFERS AND BOOKINGS (used by the PackRocket app)
+
+   A request moves through: sent -> offered -> booked, or ends as declined
+   or cancelled. The mover answers with an offer (day confirmed, price and
+   arrival window) or declines; the customer books the offer or cancels.
+
+   BOOKING_FEE_REQUIRED=true makes /book refuse until the booking-fee
+   payment is wired in. Left unset, bookings go through with no fee so
+   the app can be tested end to end.
+   ========================================================================== */
+
+async function leadForActor(req, res, role) {
+  const email = normalizeEmail(req.authEmail || (req.body && req.body.email) || "")
+  if (!email) { res.status(400).json({ ok: false, error: "Missing email" }); return null }
+  const ctx = await loadLeadWithContacts(req.params.id)
+  if (!ctx) { res.status(404).json({ ok: false, error: "Request not found" }); return null }
+  const isMover = !!ctx.moverEmail && normalizeEmail(ctx.moverEmail) === email
+  const isCustomer = !!ctx.lead.customer_email && normalizeEmail(ctx.lead.customer_email) === email
+  if ((role === "mover" && !isMover) || (role === "customer" && !isCustomer)) {
+    res.status(403).json({ ok: false, error: "This request belongs to a different account." })
+    return null
+  }
+  return ctx
+}
+
+async function notify(to, subject, text) {
+  if (!to) return
+  try {
+    await resend.emails.send({ from: "PackRocket <leads@packrocket.co>", to: [to], subject, text })
+  } catch (e) {
+    console.error("Notification email failed (non-fatal):", e?.message)
+  }
+}
+
+const usd = (n) => "$" + Math.round(Number(n)).toLocaleString("en-US")
+
+/* Mover answers a request with a price. Can be sent again to revise it. */
+app.post("/api/leads/:id/offer", async (req, res) => {
+  try {
+    const ctx = await leadForActor(req, res, "mover")
+    if (!ctx) return
+    const { lead, moverName } = ctx
+    if (!["sent", "offered"].includes(lead.status || "sent")) {
+      return res.status(409).json({ ok: false, error: `This request is already ${lead.status}.` })
+    }
+    const { pricing, total, rate, hours, window, message } = req.body || {}
+    if (!["hourly", "fixed"].includes(pricing)) return res.status(400).json({ ok: false, error: "pricing must be hourly or fixed" })
+    const r = Number(rate), h = Number(hours)
+    let t = Number(total)
+    if (pricing === "hourly") {
+      if (!(r > 0 && r < 10000) || !(h > 0 && h <= 24)) return res.status(400).json({ ok: false, error: "Enter an hourly rate and hours" })
+      t = Math.round(r * h * 100) / 100
+    } else if (!(t > 0 && t < 100000)) {
+      return res.status(400).json({ ok: false, error: "Enter a price" })
+    }
+    const update = {
+      status: "offered",
+      offer_pricing: pricing,
+      offer_total: t,
+      offer_rate: pricing === "hourly" ? r : null,
+      offer_hours: pricing === "hourly" ? h : null,
+      offer_window: String(window || "").slice(0, 40) || null,
+      offer_message: String(message || "").trim().slice(0, 1000) || null,
+      offered_at: new Date().toISOString(),
+    }
+    const { error } = await supabase.from("leads").update(update).eq("id", lead.id)
+    if (error) return res.status(500).json({ ok: false, error: "Couldn't save the offer" })
+    await notify(lead.customer_email, `${moverName} can take your move`,
+      `${moverName} answered your PackRocket request for ${lead.move_date}.\n\n` +
+      `Price: ${pricing === "hourly" ? `${usd(r)} an hour, about ${h} hours (about ${usd(t)})` : `${usd(t)} fixed`}\n` +
+      (update.offer_window ? `Arrival: ${update.offer_window}\n` : "") +
+      `\nOpen the PackRocket app to book them.\n\n– The PackRocket Team`)
+    return res.json({ ok: true, status: "offered" })
+  } catch (err) {
+    console.error("/api/leads/:id/offer error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* Mover says no. */
+app.post("/api/leads/:id/decline", async (req, res) => {
+  try {
+    const ctx = await leadForActor(req, res, "mover")
+    if (!ctx) return
+    const { lead, moverName } = ctx
+    if (!["sent", "offered"].includes(lead.status || "sent")) {
+      return res.status(409).json({ ok: false, error: `This request is already ${lead.status}.` })
+    }
+    await supabase.from("leads").update({ status: "declined", decided_at: new Date().toISOString() }).eq("id", lead.id)
+    await notify(lead.customer_email, `${moverName} can't take your move`,
+      `${moverName} isn't available for your move on ${lead.move_date}. Open PackRocket to ask another mover.\n\n– The PackRocket Team`)
+    return res.json({ ok: true, status: "declined" })
+  } catch (err) {
+    console.error("/api/leads/:id/decline error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* Customer books the mover's offer. */
+app.post("/api/leads/:id/book", async (req, res) => {
+  try {
+    const ctx = await leadForActor(req, res, "customer")
+    if (!ctx) return
+    const { lead, moverEmail, moverName } = ctx
+    if (lead.status !== "offered") {
+      return res.status(409).json({ ok: false, error: lead.status === "booked" ? "This move is already booked." : "There's no offer to book yet." })
+    }
+    if (process.env.BOOKING_FEE_REQUIRED === "true") {
+      return res.status(402).json({ ok: false, code: "PAYMENT_REQUIRED", error: "Pay the booking fee to book." })
+    }
+    const { error } = await supabase.from("leads").update({ status: "booked", booked_at: new Date().toISOString(), decided_at: new Date().toISOString(), booking_fee_cents: 0 }).eq("id", lead.id)
+    if (error) return res.status(500).json({ ok: false, error: "Couldn't book" })
+    try {
+      await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I booked you for ${lead.move_date}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }])
+    } catch {}
+    await notify(moverEmail, `Booked: ${lead.customer_name} on ${lead.move_date}`,
+      `${lead.customer_name} booked ${moverName} for ${lead.move_date} at ${usd(lead.offer_total)}.\n\n` +
+      `Phone: ${lead.customer_phone}\nMessage them in the PackRocket app.\n\n– The PackRocket Team`)
+    return res.json({ ok: true, status: "booked" })
+  } catch (err) {
+    console.error("/api/leads/:id/book error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* Customer cancels a request or a booking. */
+app.post("/api/leads/:id/cancel", async (req, res) => {
+  try {
+    const ctx = await leadForActor(req, res, "customer")
+    if (!ctx) return
+    const { lead, moverEmail } = ctx
+    if (!["sent", "offered", "booked"].includes(lead.status || "sent")) {
+      return res.status(409).json({ ok: false, error: `This request is already ${lead.status}.` })
+    }
+    await supabase.from("leads").update({ status: "cancelled", decided_at: new Date().toISOString() }).eq("id", lead.id)
+    await notify(moverEmail, `Canceled: ${lead.customer_name} on ${lead.move_date}`,
+      `${lead.customer_name} canceled their ${lead.status === "booked" ? "booking" : "request"} for ${lead.move_date}. That day is open again.\n\n– The PackRocket Team`)
+    return res.json({ ok: true, status: "cancelled" })
+  } catch (err) {
+    console.error("/api/leads/:id/cancel error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
   }
 })
@@ -2279,6 +2438,12 @@ app.post("/api/update-listing", async (req, res) => {
      business_hours,
      verified_subtitle,
      crew_type,
+     pricing_type,
+     hourly_rate,
+     starting_price,
+     crew_size,
+     insurance_status,
+     truck_color,
    } = req.body || {}
 
     if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
@@ -2303,6 +2468,40 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
       updates.crew_type = crew_type === "labor_only" ? "labor_only" : "truck"
     }
 
+    if (pricing_type !== undefined) {
+      if (!["hourly", "start", "quote"].includes(pricing_type)) return res.status(400).json({ ok: false, error: "pricing_type must be hourly, start or quote" })
+      updates.pricing_type = pricing_type
+    }
+    const money = (v) => (v === null || v === "" ? null : Number(v))
+    if (hourly_rate !== undefined) {
+      const n = money(hourly_rate)
+      if (n !== null && !(n > 0 && n < 10000)) return res.status(400).json({ ok: false, error: "Hourly rate looks wrong" })
+      updates.hourly_rate = n
+    }
+    if (starting_price !== undefined) {
+      const n = money(starting_price)
+      if (n !== null && !(n > 0 && n < 100000)) return res.status(400).json({ ok: false, error: "Starting price looks wrong" })
+      updates.starting_price = n
+    }
+    if (crew_size !== undefined) {
+      const n = crew_size === null || crew_size === "" ? null : parseInt(crew_size, 10)
+      if (n !== null && !(n >= 1 && n <= 20)) return res.status(400).json({ ok: false, error: "Crew size looks wrong" })
+      updates.crew_size = n
+    }
+    if (truck_color !== undefined) {
+      if (truck_color && !/^#[0-9a-fA-F]{6}$/.test(truck_color)) return res.status(400).json({ ok: false, error: "truck_color must look like #F2B632" })
+      updates.truck_color = truck_color || null
+    }
+    let insuranceNowInsured = false
+    if (insurance_status !== undefined) {
+      const v = insurance_status || null
+      if (v && !["insured", "on_request", "none"].includes(v)) return res.status(400).json({ ok: false, error: "insurance_status must be insured, on_request or none" })
+      const { data: before } = await supabase.from("movers").select("insurance_status").ilike("email", normalizeEmail(email)).maybeSingle()
+      insuranceNowInsured = v === "insured" && before?.insurance_status !== "insured"
+      updates.insurance_status = v
+      updates.insurance_updated_at = new Date().toISOString()
+    }
+
     const { error } = await supabase
       .from("movers")
       .update(updates)
@@ -2314,6 +2513,21 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
     }
 
     console.log("✅ Updated movers listing for:", email)
+
+    // A mover just said they're insured. PackRocket doesn't verify this,
+    // but the team gets a heads-up so they can take a look.
+    if (insuranceNowInsured) {
+      try {
+        await resend.emails.send({
+          from: "PackRocket <noreply@packrocket.co>",
+          to: [process.env.ADMIN_EMAIL || "support@packrocket.co"],
+          subject: `Mover says they're insured: ${email}`,
+          text: `${email} just marked their listing as insured on PackRocket.\n\nPackRocket does not verify insurance. Take a look if you want to follow up.`,
+        })
+      } catch (e) {
+        console.error("Insurance notice email failed (non-fatal):", e?.message)
+      }
+    }
     return res.json({ ok: true })
   } catch (err) {
     console.error("/api/update-listing error:", err?.message || err)
@@ -3136,7 +3350,7 @@ app.delete("/api/customer/saved-movers", async (req, res) => {
 async function fetchCustomerLeads(email) {
   const { data: leadsRows, error } = await supabase
     .from("leads")
-    .select("id, mover_id, move_date, pickup_address, dropoff_address, home_size, notes, sent_status, sent_at, created_at")
+    .select("id, mover_id, move_date, pickup_address, dropoff_address, home_size, notes, preferred_time, sent_status, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at")
     .ilike("customer_email", email)
     .order("created_at", { ascending: false })
     .limit(100)
@@ -3154,7 +3368,7 @@ async function fetchCustomerLeads(email) {
   // email — join through that to get the listing-facing fields.
   const moverEmails = [...new Set((profileRows || []).map((m) => m.email).filter(Boolean))]
   const { data: listingRows } = moverEmails.length
-    ? await supabase.from("movers").select("email, hero_photo_url, verified").in("email", moverEmails)
+    ? await supabase.from("movers").select("id, name, email, hero_photo_url, verified, truck_color, insurance_status").in("email", moverEmails)
     : { data: [] }
   const listingByEmail = Object.fromEntries(
     (listingRows || []).map((m) => [String(m.email || "").toLowerCase(), m])
@@ -3190,7 +3404,19 @@ async function fetchCustomerLeads(email) {
       moverLogo: mover?.logo_url || "",
       moverPhoto: listing?.hero_photo_url || "",
       moverVerified: !!listing?.verified,
-      moverPhone: mover?.phone_e164 || "",
+      // The phone number is only shared once the move is booked.
+      moverPhone: l.status === "booked" ? (mover?.phone_e164 || "") : "",
+      listingId: listing?.id || null,
+      truckColor: listing?.truck_color || "",
+      status: l.status || "sent",
+      preferredTime: l.preferred_time || "",
+      items: l.items || null,
+      offer: l.offered_at ? {
+        pricing: l.offer_pricing, total: l.offer_total !== null ? Number(l.offer_total) : null,
+        rate: l.offer_rate !== null ? Number(l.offer_rate) : null, hours: l.offer_hours !== null ? Number(l.offer_hours) : null,
+        window: l.offer_window || "", message: l.offer_message || "", offeredAt: l.offered_at,
+      } : null,
+      bookedAt: l.booked_at || null,
       moveDate: l.move_date,
       pickupAddress: l.pickup_address,
       dropoffAddress: l.dropoff_address,
