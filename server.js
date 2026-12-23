@@ -2879,6 +2879,7 @@ app.post("/api/signup", async (req, res) => {
         await upsertSupabaseMoverFromProfile(savedProfile).catch((e) =>
           console.error("Movers sync on Free signup failed:", e)
         )
+        notifyMoverReview({ email: normalizedEmail, businessName, phoneE164, zipCode })
       }
 
       return res.json({ ok: true, url: `${baseUrl}/dashboard?email=${encodeURIComponent(normalizedEmail)}` })
@@ -3214,6 +3215,7 @@ app.post("/api/session/social", async (req, res) => {
     if (upsertErr) return res.status(400).json({ ok: false, code: "PROFILE_UPSERT_FAILED", error: "We couldn't finish setting up your account. Please try again." })
     const { data: saved } = await supabase.from("profiles").select("*").eq("id", user.id).maybeSingle()
     if (saved) await upsertSupabaseMoverFromProfile(saved).catch((e) => console.error("Movers sync on social signup failed:", e))
+    notifyMoverReview({ email, businessName, phoneE164, zipCode })
     return res.json({ ok: true, role, email, name: businessName, created: true })
   } catch (err) {
     console.error("/api/session/social error:", err)
@@ -3852,6 +3854,22 @@ const crypto = require("crypto")
 const ADMIN_TO = () => process.env.ADMIN_EMAIL || "support@packrocket.co"
 const approvalSig = (id) => crypto.createHmac("sha256", process.env.CRON_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "packrocket").update("approve:" + id).digest("hex").slice(0, 32)
 
+// Emails PackRocket a new mover to look over, with one-tap approve links.
+async function notifyMoverReview({ email, businessName, phoneE164, zipCode }) {
+  try {
+    const { data: mover } = await supabase.from("movers").select("id").ilike("email", email).maybeSingle()
+    if (!mover?.id) return
+    const base = process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"
+    const link = (act) => `${base}/api/admin/mover-review?id=${mover.id}&act=${act}&sig=${approvalSig(mover.id + ":" + act)}`
+    await resend.emails.send({
+      from: "PackRocket <noreply@packrocket.co>",
+      to: [ADMIN_TO()],
+      subject: `New mover to review: ${businessName || email}`,
+      text: `${businessName || "A mover"} joined PackRocket.\n\nEmail: ${email}\nPhone: ${phoneE164 || "-"}\nZIP: ${zipCode || "-"}\n\nThey can set up their profile now. Customers in the app can't see them until you approve.\n\nApprove: ${link("approve")}\nDon't approve: ${link("reject")}\n`,
+    })
+  } catch (e) { console.error("Admin review email failed:", e?.message) }
+}
+
 async function signedInUser(req) {
   const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)
   if (!m) return null
@@ -3931,17 +3949,7 @@ app.post("/api/account/mover", async (req, res) => {
     const { data: saved } = await supabase.from("profiles").select("*").eq("id", user.id).maybeSingle()
     if (saved) await upsertSupabaseMoverFromProfile(saved).catch((e) => console.error("Movers sync on become-mover failed:", e))
 
-    const { data: mover } = await supabase.from("movers").select("id").ilike("email", user.email).maybeSingle()
-    if (mover?.id) {
-      const base = process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"
-      const link = (act) => `${base}/api/admin/mover-review?id=${mover.id}&act=${act}&sig=${approvalSig(mover.id + ":" + act)}`
-      resend.emails.send({
-        from: "PackRocket <noreply@packrocket.co>",
-        to: [ADMIN_TO()],
-        subject: `New mover to review: ${businessName}`,
-        text: `${businessName} joined from the app.\n\nEmail: ${user.email}\nPhone: ${phoneE164}\nZIP: ${zipCode}\n\nThey can set up their profile now. Customers can't see them until you approve.\n\nApprove: ${link("approve")}\nDon't approve: ${link("reject")}\n`,
-      }).catch((e) => console.error("Admin review email failed:", e?.message))
-    }
+    notifyMoverReview({ email: user.email, businessName, phoneE164, zipCode })
     return res.json(await accountFor(user))
   } catch (err) {
     console.error("/api/account/mover error:", err)
