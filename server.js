@@ -2318,10 +2318,9 @@ app.get("/api/movers/nearby", async (req, res) => {
       return res.status(400).json({ ok: false, error: "Could not resolve location." })
     }
 
-    const { data: allMovers, error } = await supabase
-      .from("movers")
-      .select("*")
-      .limit(500)
+    let moversQuery = supabase.from("movers").select("*").limit(500)
+    if (listedOnly) moversQuery = moversQuery.eq("listed", true)
+    const { data: allMovers, error } = await moversQuery
 
     if (error) return res.status(500).json({ ok: false, error: "Failed to fetch movers" })
 
@@ -2362,6 +2361,16 @@ app.get("/api/movers", async (req, res) => {
     const queryRaw = String(req.query.query || "").trim()
 
     const qRaw = queryRaw || [cityRaw, stateRaw].filter(Boolean).join(" ").trim()
+    // The app sends listed=1 so it only shows movers PackRocket has approved.
+    // With all=1 and no place, it gets every listed mover (the app's first look).
+    const listedOnly = req.query.listed === "1"
+    if (!qRaw && req.query.all === "1") {
+      let q = supabase.from("movers").select("*").limit(200)
+      if (listedOnly) q = q.eq("listed", true)
+      const { data, error } = await q.order("created_at", { ascending: true })
+      if (error) return res.status(500).json({ error: "Failed to fetch movers" })
+      return res.json({ records: (data || []).map((m) => mapMoverToAirtableShape(m)) })
+    }
     if (!qRaw) return res.json({ records: [] })
 
     let customerLat = null
@@ -3172,6 +3181,15 @@ app.post("/api/session/social", async (req, res) => {
     const { data: profile } = await supabase.from("profiles").select("id, email, full_name, business_name").eq("email", email).maybeSingle()
     const { data: customer } = await supabase.from("customers").select("*").eq("email", email).maybeSingle()
 
+    // The app keeps one account for both sides: it signs in, then asks /api/account which sides exist.
+    if (req.body?.unified === true) {
+      if (!customer && !profile) {
+        const { error } = await supabase.from("customers").insert([{ id: user.id, email, full_name: fullName }])
+        if (error) return res.status(400).json({ ok: false, code: "PROFILE_UPSERT_FAILED", error: "We couldn't finish setting up your account. Please try again." })
+      }
+      return res.json({ ok: true, email, name: profile?.business_name || customer?.full_name || profile?.full_name || fullName })
+    }
+
     if (role === "customer") {
       if (customer) return res.json({ ok: true, role, email, name: customer.full_name || fullName })
       if (profile) return res.status(400).json({ ok: false, code: "EMAIL_IS_MOVER", error: "This account is set up as a mover. Use \u201cI'm a mover\u201d to sign in." })
@@ -3822,6 +3840,162 @@ app.get("/api/customer/recently-viewed", async (req, res) => {
   } catch (err) {
     console.error("/api/customer/recently-viewed error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+/* -------------------- One account, two sides --------------------
+   In the app a person signs in once. They can plan a move, and they can
+   also run a moving business from the same account. New movers start
+   unlisted: PackRocket looks them over before customers can see them.
+   ------------------------------------------------------------------ */
+const crypto = require("crypto")
+const ADMIN_TO = () => process.env.ADMIN_EMAIL || "support@packrocket.co"
+const approvalSig = (id) => crypto.createHmac("sha256", process.env.CRON_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "packrocket").update("approve:" + id).digest("hex").slice(0, 32)
+
+async function signedInUser(req) {
+  const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)
+  if (!m) return null
+  const { data, error } = await supabase.auth.getUser(m[1])
+  if (error || !data?.user?.email) return null
+  return { id: data.user.id, email: normalizeEmail(data.user.email), meta: data.user.user_metadata || {} }
+}
+
+async function accountFor(user) {
+  const [{ data: customer }, { data: profile }, { data: mover }] = await Promise.all([
+    supabase.from("customers").select("id, full_name").eq("email", user.email).maybeSingle(),
+    supabase.from("profiles").select("id, full_name, business_name, approval_status").eq("email", user.email).maybeSingle(),
+    supabase.from("movers").select("id, listed").ilike("email", user.email).maybeSingle(),
+  ])
+  return {
+    ok: true,
+    email: user.email,
+    name: customer?.full_name || profile?.full_name || user.meta.full_name || user.meta.name || "",
+    customer: !!customer,
+    mover: profile ? {
+      business: profile.business_name || profile.full_name || "",
+      listingId: mover?.id || null,
+      status: mover?.listed ? "live" : profile.approval_status === "rejected" ? "not_approved" : "in_review",
+    } : null,
+  }
+}
+
+app.get("/api/account", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    return res.json(await accountFor(user))
+  } catch (err) {
+    console.error("/api/account error:", err)
+    return res.status(500).json({ ok: false, error: "Something went wrong. Please try again." })
+  }
+})
+
+app.post("/api/account/customer", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data: have } = await supabase.from("customers").select("id").eq("email", user.email).maybeSingle()
+    if (!have) {
+      const { data: profile } = await supabase.from("profiles").select("full_name").eq("email", user.email).maybeSingle()
+      const { error } = await supabase.from("customers").insert([{ id: user.id, email: user.email, full_name: profile?.full_name || user.meta.full_name || user.meta.name || "" }])
+      if (error) return res.status(400).json({ ok: false, error: "We couldn't turn on moving for this account. Please try again." })
+    }
+    return res.json(await accountFor(user))
+  } catch (err) {
+    console.error("/api/account/customer error:", err)
+    return res.status(500).json({ ok: false, error: "Something went wrong. Please try again." })
+  }
+})
+
+app.post("/api/account/mover", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data: existing } = await supabase.from("profiles").select("id").eq("email", user.email).maybeSingle()
+    if (existing) return res.json(await accountFor(user))
+
+    const businessName = String(req.body?.businessName || "").trim().slice(0, 120)
+    const phoneE164 = String(req.body?.phoneE164 || "").trim()
+    const zipCode = String(req.body?.zipCode || "").trim()
+    if (!businessName) return res.status(400).json({ ok: false, error: "Add your business name." })
+    if (!/^\+1\d{10}$/.test(phoneE164)) return res.status(400).json({ ok: false, error: "Enter a 10-digit US phone number." })
+    if (!/^\d{5}$/.test(zipCode)) return res.status(400).json({ ok: false, error: "Enter your 5-digit ZIP code." })
+
+    const { data: customer } = await supabase.from("customers").select("full_name").eq("email", user.email).maybeSingle()
+    const fullName = customer?.full_name || user.meta.full_name || user.meta.name || ""
+    const { error: upsertErr } = await supabase.from("profiles").upsert({
+      id: user.id, email: user.email, full_name: fullName, business_name: businessName, phone_e164: phoneE164, zip: zipCode,
+      sms_opt_in: false, plan: "Free", status: "active", approval_status: "pending",
+    }, { onConflict: "id" })
+    if (upsertErr) return res.status(400).json({ ok: false, error: "We couldn't set up your business. Please try again." })
+    const { data: saved } = await supabase.from("profiles").select("*").eq("id", user.id).maybeSingle()
+    if (saved) await upsertSupabaseMoverFromProfile(saved).catch((e) => console.error("Movers sync on become-mover failed:", e))
+
+    const { data: mover } = await supabase.from("movers").select("id").ilike("email", user.email).maybeSingle()
+    if (mover?.id) {
+      const base = process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"
+      const link = (act) => `${base}/api/admin/mover-review?id=${mover.id}&act=${act}&sig=${approvalSig(mover.id + ":" + act)}`
+      resend.emails.send({
+        from: "PackRocket <noreply@packrocket.co>",
+        to: [ADMIN_TO()],
+        subject: `New mover to review: ${businessName}`,
+        text: `${businessName} joined from the app.\n\nEmail: ${user.email}\nPhone: ${phoneE164}\nZIP: ${zipCode}\n\nThey can set up their profile now. Customers can't see them until you approve.\n\nApprove: ${link("approve")}\nDon't approve: ${link("reject")}\n`,
+      }).catch((e) => console.error("Admin review email failed:", e?.message))
+    }
+    return res.json(await accountFor(user))
+  } catch (err) {
+    console.error("/api/account/mover error:", err)
+    return res.status(500).json({ ok: false, error: "Something went wrong. Please try again." })
+  }
+})
+
+// The links in the review email. Approving lists the mover in the app and tells them.
+app.get("/api/admin/mover-review", async (req, res) => {
+  try {
+    const id = String(req.query.id || ""), act = req.query.act === "reject" ? "reject" : "approve"
+    const sig = String(req.query.sig || "")
+    const want = approvalSig(id + ":" + act)
+    if (!id || sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return res.status(404).send("Not found")
+    const { data: mover } = await supabase.from("movers").select("id, name, email").eq("id", id).maybeSingle()
+    if (!mover) return res.status(404).send("Not found")
+    await supabase.from("movers").update({ listed: act === "approve" }).eq("id", id)
+    await supabase.from("profiles").update({ approval_status: act === "approve" ? "approved" : "rejected" }).ilike("email", mover.email)
+    if (act === "approve") {
+      resend.emails.send({
+        from: "PackRocket <noreply@packrocket.co>",
+        to: [normalizeEmail(mover.email)],
+        subject: "You're live on PackRocket 🚛",
+        text: `Hi ${mover.name},\n\nYour profile is approved. Customers near you can now see your truck and send you requests in the PackRocket app.\n\nTip: movers with 3 or more real photos get a "real photos" tag on their card.\n\n– The PackRocket Team`,
+      }).catch((e) => console.error("Approved email failed:", e?.message))
+    }
+    res.set("content-type", "text/html").send(`<!doctype html><meta name="viewport" content="width=device-width"><body style="font-family:system-ui;padding:32px"><h2>${act === "approve" ? "Approved" : "Not approved"}: ${String(mover.name).replace(/[<>&"]/g, "")}</h2><p>${act === "approve" ? "They're now visible in the app and got a \u201cYou're live\u201d email." : "They stay hidden from customers."}</p></body>`)
+  } catch (err) {
+    console.error("/api/admin/mover-review error:", err)
+    return res.status(500).send("Something went wrong")
+  }
+})
+
+// Report a mover, a message, a review or a customer. Apple requires a way to do this.
+app.post("/api/reports", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    const kind = String(req.body?.kind || "")
+    const targetId = String(req.body?.targetId || "").slice(0, 120)
+    const reason = String(req.body?.reason || "").trim().slice(0, 80)
+    const details = String(req.body?.details || "").trim().slice(0, 1000)
+    if (!["mover", "message", "review", "customer"].includes(kind) || !targetId || !reason) return res.status(400).json({ ok: false, error: "Pick a reason for the report." })
+    const { error } = await supabase.from("reports").insert([{ reporter_email: user?.email || null, kind, target_id: targetId, reason, details: details || null }])
+    if (error) return res.status(400).json({ ok: false, error: "We couldn't send that report. Please try again." })
+    resend.emails.send({
+      from: "PackRocket <noreply@packrocket.co>",
+      to: [ADMIN_TO()],
+      subject: `Report: ${kind} (${reason})`,
+      text: `Kind: ${kind}\nTarget: ${targetId}\nReason: ${reason}\nFrom: ${user?.email || "not signed in"}\n\n${details}`,
+    }).catch((e) => console.error("Report email failed:", e?.message))
+    return res.json({ ok: true })
+  } catch (err) {
+    console.error("/api/reports error:", err)
+    return res.status(500).json({ ok: false, error: "Something went wrong. Please try again." })
   }
 })
 
