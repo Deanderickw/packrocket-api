@@ -3949,6 +3949,27 @@ app.post("/api/account/mover", async (req, res) => {
   }
 })
 
+// Deletes the whole account: both sides, the listing and the sign-in.
+app.post("/api/account/delete", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data: customer } = await supabase.from("customers").select("id").eq("email", user.email).maybeSingle()
+    if (customer) {
+      await supabase.from("saved_movers").delete().eq("customer_id", customer.id)
+      await supabase.from("customers").delete().eq("id", customer.id)
+    }
+    await supabase.from("movers").delete().ilike("email", user.email)
+    await supabase.from("profiles").delete().eq("email", user.email)
+    const { error } = await supabase.auth.admin.deleteUser(user.id)
+    if (error) return res.status(500).json({ ok: false, error: "Couldn't delete the account. Email support@packrocket.co." })
+    return res.json({ ok: true })
+  } catch (err) {
+    console.error("/api/account/delete error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
 // The links in the review email. Approving lists the mover in the app and tells them.
 app.get("/api/admin/mover-review", async (req, res) => {
   try {
