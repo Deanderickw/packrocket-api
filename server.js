@@ -3856,7 +3856,41 @@ const US_STATES = { AL: "Alabama", AK: "Alaska", AZ: "Arizona", AR: "Arkansas", 
 const stateName = (v) => { const t = String(v || "").trim(); if (!t) return ""; const up = t.toUpperCase(); return US_STATES[up] || Object.values(US_STATES).find((n) => n.toLowerCase() === t.toLowerCase()) || t }
 const LONG_DISTANCE = /(out[\s-]*of[\s-]*state|interstate|long[\s-]*distance|cross[\s-]*country|nationwide|state[\s-]*to[\s-]*state|anywhere in the (us|u\.s\.|country))/i
 
+// Service areas are stored one per line. A line like "Daphne, AL" is one town in one state;
+// older free-text lists separated by commas are still read as one town per comma.
+function serviceEntries(text) {
+  const out = []
+  for (const line of String(text || "").split(/[\n;]+/).map((x) => x.trim()).filter(Boolean)) {
+    if (/^[^,]+,\s*[A-Za-z]{2}$/.test(line)) out.push(line.replace(/\s*,\s*/, ", "))
+    else out.push(...line.split(",").map((x) => x.trim()).filter(Boolean))
+  }
+  return out
+}
+
+/* US cities and towns, from the bundled ZIP code list (no lookups over the network).
+   Each city appears once per state, at the middle of its ZIP codes. */
+let CITY_INDEX = null
+function cityIndex() {
+  if (CITY_INDEX) return CITY_INDEX
+  const byKey = new Map()
+  for (const z of Object.values(require("zipcodes").codes)) {
+    if (z.country !== "US" || !US_STATES[z.state] || !isFinite(z.latitude)) continue
+    const name = String(z.city).replace(/\b\w/g, (c) => c.toUpperCase()), key = name.toLowerCase() + "|" + z.state
+    const c = byKey.get(key) || { name, state: z.state, lat: 0, lng: 0, n: 0 }
+    c.lat += z.latitude; c.lng += z.longitude; c.n++
+    byKey.set(key, c)
+  }
+  CITY_INDEX = [...byKey.values()].map((c) => ({ name: c.name, state: c.state, lat: +(c.lat / c.n).toFixed(4), lng: +(c.lng / c.n).toFixed(4), size: c.n, key: c.name.toLowerCase() }))
+  return CITY_INDEX
+}
+function findCity(name, state) {
+  const k = String(name || "").trim().toLowerCase(), st = String(state || "").trim().toUpperCase()
+  return cityIndex().find((c) => c.key === k && c.state === st) || null
+}
+
 async function placeTown(name, base) {
+  const exact = String(name).match(/^(.+),\s*([A-Za-z]{2})$/)
+  if (exact) { const c = findCity(exact[1], exact[2]); if (c) return { name: c.name, lat: c.lat, lng: c.lng, state: stateName(c.state) } }
   const near = (lat, lng) => !base || haversineMiles(base.lat, base.lng, lat, lng) <= Math.max(150, (base.radius || 50) * 3)
   if (process.env.GOOGLE_MAPS_API_KEY) {
     try {
@@ -3886,14 +3920,14 @@ async function placeTown(name, base) {
 
 app.get("/api/movers/:id/service-area", async (req, res) => {
   try {
-    const { data: m } = await supabase.from("movers").select("id, city, state, zip, lat, lng, service_radius_miles, service_areas, service_area_cache").eq("id", req.params.id).maybeSingle()
+    const { data: m } = await supabase.from("movers").select("id, city, state, zip, lat, lng, service_radius_miles, service_areas, service_area_cache, moves_local, moves_long_distance, moves_interstate").eq("id", req.params.id).maybeSingle()
     if (!m) return res.status(404).json({ ok: false, error: "Mover not found" })
     const radius = Number(m.service_radius_miles) || null
     const base = isFinite(m.lat) && isFinite(m.lng) && m.lat !== null ? { lat: m.lat, lng: m.lng, radius: radius || 50, city: String(m.city || "").trim(), state: stateName(m.state) } : null
-    const entries = String(m.service_areas || "").split(/[\n;,]+/).map((x) => x.trim()).filter(Boolean)
+    const entries = serviceEntries(m.service_areas)
     const longDistance = entries.filter((x) => LONG_DISTANCE.test(x))
-    const towns = [...new Set(entries.filter((x) => !LONG_DISTANCE.test(x)))].slice(0, 40)
-    const key = JSON.stringify([towns, base && [base.lat, base.lng]])
+    const towns = [...new Set(entries.filter((x) => !LONG_DISTANCE.test(x)))].slice(0, 80)
+    const key = areaKey(towns, base)
     let points = m.service_area_cache?.key === key ? m.service_area_cache.points : null
     if (!points) {
       points = []
@@ -3908,11 +3942,89 @@ app.get("/api/movers/:id/service-area", async (req, res) => {
       radiusMiles: radius,
       towns: points,
       states,
-      longDistance: longDistance.length > 0,
+      longDistance: longDistance.length > 0 || m.moves_long_distance === true || m.moves_interstate === true,
       longDistanceNotes: longDistance,
+      moveTypes: { local: m.moves_local !== false, longDistance: m.moves_long_distance === true || (m.moves_long_distance === null && longDistance.length > 0), interstate: m.moves_interstate === true || (m.moves_interstate === null && longDistance.some((x) => /state|interstate|nationwide|country/i.test(x))) },
     })
   } catch (err) {
     console.error("/api/movers/:id/service-area error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+const areaKey = (towns, base) => JSON.stringify([towns, base && [base.lat, base.lng]])
+
+// City search for the app: "dap" or "daphne, al" -> matching US cities with their state.
+app.get("/api/places", (req, res) => {
+  const q = String(req.query.q || "").trim().toLowerCase().replace(/\s+/g, " ").slice(0, 60)
+  const [namePart, statePart] = q.split(",").map((x) => (x || "").trim())
+  if (namePart.length < 2) return res.json({ ok: true, places: [] })
+  const st = statePart ? (statePart.length === 2 ? statePart.toUpperCase() : Object.keys(US_STATES).find((k) => US_STATES[k].toLowerCase().startsWith(statePart))) : null
+  const hits = cityIndex().filter((c) => c.key.startsWith(namePart) && (!st || c.state === st))
+    .sort((a, b) => (b.key === namePart) - (a.key === namePart) || b.size - a.size)
+    .slice(0, 8)
+  return res.json({ ok: true, places: hits.map((c) => ({ name: c.name, state: c.state, stateName: US_STATES[c.state], lat: c.lat, lng: c.lng })) })
+})
+
+// The signed-in mover's own row. These routes are new and app-only, so they always require sign-in.
+async function ownMover(req) {
+  const email = await signedInEmail(req)
+  if (!email) return { status: 401, body: { ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." } }
+  const { data: m } = await supabase.from("movers").select("id, email, lat, lng, service_radius_miles, service_areas, moves_local, moves_long_distance, moves_interstate").ilike("email", email).maybeSingle()
+  if (!m) return { status: 404, body: { ok: false, code: "NO_MOVER_PROFILE", error: "We couldn't find your mover profile. Finish setting it up first." } }
+  return { m }
+}
+
+// A mover's service areas, for editing in the app.
+app.get("/api/mover/service-areas", async (req, res) => {
+  try {
+    const { m, status, body } = await ownMover(req)
+    if (!m) return res.status(status).json(body)
+    const entries = serviceEntries(m.service_areas), notes = entries.filter((x) => LONG_DISTANCE.test(x))
+    const towns = []
+    for (const e of entries.filter((x) => !LONG_DISTANCE.test(x))) {
+      const exact = e.match(/^(.+),\s*([A-Za-z]{2})$/), c = exact ? findCity(exact[1], exact[2]) : null
+      towns.push(c ? { name: c.name, state: c.state, lat: c.lat, lng: c.lng } : { name: e, state: "", lat: null, lng: null })
+    }
+    return res.json({ ok: true, towns, moveTypes: {
+      local: m.moves_local !== false,
+      longDistance: m.moves_long_distance ?? notes.length > 0,
+      interstate: m.moves_interstate ?? notes.some((x) => /state|interstate|nationwide|country/i.test(x)),
+    } })
+  } catch (err) {
+    console.error("GET /api/mover/service-areas error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+// Saves the towns (checked against the city list, so only real places are stored) and the kinds of moves.
+app.put("/api/mover/service-areas", async (req, res) => {
+  try {
+    const { m, status, body } = await ownMover(req)
+    if (!m) return res.status(status).json(body)
+    const raw = Array.isArray(req.body?.towns) ? req.body.towns : []
+    if (raw.length > 80) return res.status(400).json({ ok: false, error: "That's a lot of places. Keep it to 80 or fewer." })
+    const seen = new Set(), towns = []
+    for (const t of raw) {
+      const c = findCity(t?.name, t?.state)
+      if (!c) return res.status(400).json({ ok: false, error: `We couldn't find ${String(t?.name || "a place")}${t?.state ? ", " + t.state : ""}. Pick it from the search list.` })
+      const k = c.key + "|" + c.state
+      if (seen.has(k)) continue
+      seen.add(k); towns.push(c)
+    }
+    const types = req.body?.moveTypes || {}
+    const local = types.local !== false, longDistance = types.longDistance === true, interstate = types.interstate === true
+    if (!local && !longDistance && !interstate) return res.status(400).json({ ok: false, error: "Pick at least one kind of move you take." })
+    if (!towns.length) return res.status(400).json({ ok: false, error: "Add at least one city you serve." })
+    const lines = towns.map((c) => `${c.name}, ${c.state}`)
+    // Keep the customer map fast: store the places now so nothing has to be looked up later.
+    const base = isFinite(m.lat) && m.lat !== null ? { lat: m.lat, lng: m.lng } : null
+    const cache = { key: areaKey(lines, base), points: towns.map((c) => ({ name: c.name, lat: c.lat, lng: c.lng, state: stateName(c.state) })), at: new Date().toISOString() }
+    const { error } = await supabase.from("movers").update({ service_areas: lines.join("\n"), service_area_cache: cache, moves_local: local, moves_long_distance: longDistance, moves_interstate: interstate }).eq("id", m.id)
+    if (error) { console.error("Save service areas failed:", error); return res.status(500).json({ ok: false, error: "We couldn't save that. Please try again." }) }
+    return res.json({ ok: true, saved: towns.length, moverId: m.id })
+  } catch (err) {
+    console.error("PUT /api/mover/service-areas error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
   }
 })
