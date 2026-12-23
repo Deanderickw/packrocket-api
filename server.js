@@ -2390,10 +2390,10 @@ try {
       console.warn("Query was:", cityRaw, stateRaw, queryRaw)
     }
 
-    const { data: allMovers, error } = await supabase
-      .from("movers")
-      .select("*")
-      .limit(500)
+    // Same rule as the all=1 list: the app only sees movers PackRocket has approved.
+    let moversQ = supabase.from("movers").select("*").limit(500)
+    if (listedOnly) moversQ = moversQ.eq("listed", true)
+    const { data: allMovers, error } = await moversQ
 
     if (error) return res.status(500).json({ error: "Failed to fetch movers" })
 
