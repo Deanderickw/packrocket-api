@@ -3845,6 +3845,78 @@ app.get("/api/customer/recently-viewed", async (req, res) => {
   }
 })
 
+/* -------------------- Service area --------------------
+   A mover lists the towns they serve as plain text, one per line. This finds
+   each one on the map near the mover's base (the same name can exist in many
+   states), keeps the results so it only looks them up once, and pulls notes
+   like "Out of state moves" out as long-distance service. Nothing is assumed:
+   a town that can't be placed is returned by name only.
+   ------------------------------------------------------- */
+const US_STATES = { AL: "Alabama", AK: "Alaska", AZ: "Arizona", AR: "Arkansas", CA: "California", CO: "Colorado", CT: "Connecticut", DE: "Delaware", DC: "District of Columbia", FL: "Florida", GA: "Georgia", HI: "Hawaii", ID: "Idaho", IL: "Illinois", IN: "Indiana", IA: "Iowa", KS: "Kansas", KY: "Kentucky", LA: "Louisiana", ME: "Maine", MD: "Maryland", MA: "Massachusetts", MI: "Michigan", MN: "Minnesota", MS: "Mississippi", MO: "Missouri", MT: "Montana", NE: "Nebraska", NV: "Nevada", NH: "New Hampshire", NJ: "New Jersey", NM: "New Mexico", NY: "New York", NC: "North Carolina", ND: "North Dakota", OH: "Ohio", OK: "Oklahoma", OR: "Oregon", PA: "Pennsylvania", RI: "Rhode Island", SC: "South Carolina", SD: "South Dakota", TN: "Tennessee", TX: "Texas", UT: "Utah", VT: "Vermont", VA: "Virginia", WA: "Washington", WV: "West Virginia", WI: "Wisconsin", WY: "Wyoming" }
+const stateName = (v) => { const t = String(v || "").trim(); if (!t) return ""; const up = t.toUpperCase(); return US_STATES[up] || Object.values(US_STATES).find((n) => n.toLowerCase() === t.toLowerCase()) || t }
+const LONG_DISTANCE = /(out[\s-]*of[\s-]*state|interstate|long[\s-]*distance|cross[\s-]*country|nationwide|state[\s-]*to[\s-]*state|anywhere in the (us|u\.s\.|country))/i
+
+async function placeTown(name, base) {
+  const near = (lat, lng) => !base || haversineMiles(base.lat, base.lng, lat, lng) <= Math.max(150, (base.radius || 50) * 3)
+  if (process.env.GOOGLE_MAPS_API_KEY) {
+    try {
+      const bounds = base ? `&bounds=${base.lat - 2},${base.lng - 2.5}|${base.lat + 2},${base.lng + 2.5}` : ""
+      const r = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(name)}&components=country:US${bounds}&key=${process.env.GOOGLE_MAPS_API_KEY}`, { signal: AbortSignal.timeout(8000) })
+      const j = await r.json()
+      for (const g of j.results || []) {
+        const { lat, lng } = g.geometry.location
+        if (!near(lat, lng)) continue
+        const st = (g.address_components || []).find((c) => c.types.includes("administrative_area_level_1"))
+        return { name, lat, lng, state: stateName(st?.short_name || st?.long_name) }
+      }
+    } catch (e) { console.warn("Service area geocode (Google) failed:", e.message) }
+  }
+  try {
+    const box = base ? `&viewbox=${base.lng - 2.5},${base.lat + 2},${base.lng + 2.5},${base.lat - 2}&bounded=1` : ""
+    const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=5&countrycodes=us&q=${encodeURIComponent(name)}${box}`, { headers: { "User-Agent": "PackRocket/1.0 (support@packrocket.co)" }, signal: AbortSignal.timeout(8000) })
+    const j = await r.json()
+    for (const g of j || []) {
+      const lat = parseFloat(g.lat), lng = parseFloat(g.lon)
+      if (!near(lat, lng)) continue
+      return { name, lat, lng, state: stateName(g.address?.state) }
+    }
+  } catch (e) { console.warn("Service area geocode (Nominatim) failed:", e.message) }
+  return null
+}
+
+app.get("/api/movers/:id/service-area", async (req, res) => {
+  try {
+    const { data: m } = await supabase.from("movers").select("id, city, state, zip, lat, lng, service_radius_miles, service_areas, service_area_cache").eq("id", req.params.id).maybeSingle()
+    if (!m) return res.status(404).json({ ok: false, error: "Mover not found" })
+    const radius = Number(m.service_radius_miles) || null
+    const base = isFinite(m.lat) && isFinite(m.lng) && m.lat !== null ? { lat: m.lat, lng: m.lng, radius: radius || 50, city: String(m.city || "").trim(), state: stateName(m.state) } : null
+    const entries = String(m.service_areas || "").split(/[\n;,]+/).map((x) => x.trim()).filter(Boolean)
+    const longDistance = entries.filter((x) => LONG_DISTANCE.test(x))
+    const towns = [...new Set(entries.filter((x) => !LONG_DISTANCE.test(x)))].slice(0, 40)
+    const key = JSON.stringify([towns, base && [base.lat, base.lng]])
+    let points = m.service_area_cache?.key === key ? m.service_area_cache.points : null
+    if (!points) {
+      points = []
+      for (const t of towns) points.push((await placeTown(t, base)) || { name: t, lat: null, lng: null, state: "" })
+      await supabase.from("movers").update({ service_area_cache: { key, points, at: new Date().toISOString() } }).eq("id", m.id)
+    }
+    const placed = points.filter((p) => p.lat !== null)
+    const states = [...new Set([...placed.map((p) => p.state), ...(base?.state && !placed.length ? [base.state] : [])].filter(Boolean))]
+    return res.json({
+      ok: true,
+      base: base && { lat: base.lat, lng: base.lng, city: base.city, state: base.state },
+      radiusMiles: radius,
+      towns: points,
+      states,
+      longDistance: longDistance.length > 0,
+      longDistanceNotes: longDistance,
+    })
+  } catch (err) {
+    console.error("/api/movers/:id/service-area error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
 /* -------------------- One account, two sides --------------------
    In the app a person signs in once. They can plan a move, and they can
    also run a moving business from the same account. New movers start
