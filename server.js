@@ -2919,9 +2919,9 @@ app.post("/api/signup", async (req, res) => {
       await supabase.from("profiles").update({ stripe_customer_id: customer.id }).eq("id", user.id)
     }
 
-    // Sync to movers table
-    setImmediate(() => {
-      upsertSupabaseMoverFromProfile({
+    // Sync to movers table before answering, so the app can open the new mover's profile right away.
+    await (async () => {
+      await upsertSupabaseMoverFromProfile({
         id: user.id,
         email: normalizedEmail,
         full_name: fullName || "",
@@ -2933,7 +2933,7 @@ app.post("/api/signup", async (req, res) => {
         logo_url: "",
         plan,
       }).catch((e) => console.error("Movers sync on paid signup failed:", e))
-    })
+    })()
 
     const planPath = plan === "Pro" ? "/pro" : plan === "Enterprise" ? "/enterprise" : "/starter"
     const priceId = PRICE_IDS[plan]
