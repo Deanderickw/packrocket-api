@@ -48,10 +48,29 @@ const resend = new Resend(process.env.RESEND_API_KEY)
   }
 }
 
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"]
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => cb(null, IMAGE_TYPES.includes(String(file.mimetype).toLowerCase())),
 })
+// What a file really is, from its first bytes, so a renamed page or script can't be stored as a "photo".
+function imageKind(buf) {
+  if (!buf || buf.length < 12) return null
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg"
+  if (buf.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png"
+  if (buf.slice(0, 4).toString() === "RIFF" && buf.slice(8, 12).toString() === "WEBP") return "image/webp"
+  if (buf.slice(4, 8).toString() === "ftyp" && /^(heic|heix|hevc|mif1|msf1|heim|heis)$/.test(buf.slice(8, 12).toString())) return "image/heic"
+  return null
+}
+// Runs after multer on every upload route: refuses anything that isn't really an image.
+function realImage(req, res, next) {
+  if (!req.file) return next()
+  const kind = imageKind(req.file.buffer)
+  if (!kind) return res.status(400).json({ ok: false, code: "NOT_AN_IMAGE", error: "That file isn't a photo. Use a JPEG, PNG, WebP or HEIC image." })
+  req.file.mimetype = kind
+  next()
+}
 
 const LOGO_BUCKET = process.env.SUPABASE_LOGO_BUCKET || "logos"
 
@@ -188,7 +207,6 @@ function mapProfileToMover(profileRow) {
 async function geocodeMoverAddress({ city, state, zip }) {
   const parts = [city, state, zip].filter(Boolean).join(" ").trim()
   if (!parts) throw new Error("No address to geocode")
-  console.log("Geocoding parts:", parts)
 
   // 1. Google Maps (primary)
   if (process.env.GOOGLE_MAPS_API_KEY) {
@@ -198,7 +216,6 @@ async function geocodeMoverAddress({ city, state, zip }) {
       const data = await res.json()
       if (data.status === "OK" && data.results?.[0]) {
         const loc = data.results[0].geometry.location
-        console.log("Google geocoded:", loc.lat, loc.lng)
         return { lat: loc.lat, lng: loc.lng }
       }
       console.warn("Google geocoder no results:", data.status)
@@ -274,7 +291,6 @@ async function upsertSupabaseMoverFromProfile(profileRow) {
         const coords = await geocodeMoverAddress({ city, state, zip })
         lat = coords.lat
         lng = coords.lng
-        console.log(`📍 Geocoded ${email}: ${lat}, ${lng}`)
 
         await supabase
           .from("profiles")
@@ -312,10 +328,8 @@ async function upsertSupabaseMoverFromProfile(profileRow) {
 
     if (existing?.id) {
       await supabase.from("movers").update(moverData).eq("id", existing.id)
-      console.log("✅ Supabase movers upsert (update) for:", email)
     } else {
       await supabase.from("movers").insert([moverData])
-      console.log("✅ Supabase movers upsert (insert) for:", email)
     }
   } catch (err) {
     console.error("Supabase movers sync failed:", err)
@@ -577,7 +591,44 @@ app.post(
 
 /* --------------------- JSON middleware ------------------ */
 
-app.use(express.json())
+app.set("trust proxy", 1) // Render's proxy: the visitor's address is the first hop
+app.use(express.json({ limit: "200kb" }))
+
+const hits = new Map()
+setInterval(() => { const now = Date.now(); for (const [k, v] of hits) if (v.until < now) hits.delete(k) }, 60_000).unref()
+function over(key, max, windowMs) {
+  const now = Date.now(), h = hits.get(key)
+  if (!h || h.until < now) { hits.set(key, { n: 1, until: now + windowMs }); return false }
+  h.n++
+  return h.n > max
+}
+const MIN = 60_000
+const LIMITS = [
+  // [method, path test, max per window, window, by email too]
+  ["POST", /^\/api\/(login|customer\/login|session\/social)$/, 10, 15 * MIN, true],
+  ["POST", /^\/api\/(signup|customer\/signup)$/, 5, 60 * MIN, false],
+  ["POST", /^\/api\/(app\/)?forgot-password$/, 5, 60 * MIN, true],
+  ["POST", /^\/api\/(app\/reset-password|reset-password|account\/password|update-password)$/, 10, 15 * MIN, true],
+  ["POST", /^\/api\/leads$/, 15, 60 * MIN, false],
+  ["POST", /^\/api\/leads\/[^/]+\/messages$|^\/api\/message$/, 60, 10 * MIN, false],
+  ["POST", /^\/api\/(upload-|customer\/avatar)/, 30, 10 * MIN, false],
+  ["POST", /^\/api\/leads\/[^/]+\/(checkout|confirm-payment|book)$/, 30, 10 * MIN, false],
+  ["POST", /^\/api\/(reports|support|reviews|search-count\/increment)/, 20, 10 * MIN, false],
+  ["GET", /^\/api\/(movers|places)/, 300, 5 * MIN, false],
+]
+app.use((req, res, next) => {
+  if (!req.path.startsWith("/api/")) return next()
+  const ip = req.ip || "?"
+  if (over(`all:${ip}`, 900, 5 * MIN)) return res.status(429).json({ ok: false, code: "SLOW_DOWN", error: "Too many requests. Wait a minute and try again." })
+  for (const [method, test, max, win, byEmail] of LIMITS) {
+    if (req.method !== method || !test.test(req.path)) continue
+    const email = byEmail ? normalizeEmail((req.body && req.body.email) || "") : ""
+    if (over(`${test.source}:${ip}`, byEmail ? max * 3 : max, win) || (email && over(`${test.source}:${email}`, max, win))) {
+      return res.status(429).json({ ok: false, code: "SLOW_DOWN", error: "Too many tries. Please wait a few minutes and try again." })
+    }
+  }
+  next()
+})
 
 /* -------------------- Sign-in check --------------------
    Account routes used to trust the email in the request, so anyone who
@@ -647,6 +698,15 @@ function matchSignedInEmail(req, res, next) {
   next()
 }
 app.use(matchSignedInEmail)
+
+/* Sign out: ends this session on the server too, so a copied token or refresh token stops working. */
+app.post("/api/session/logout", async (req, res) => {
+  try {
+    const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)
+    if (m) await supabase.auth.admin.signOut(m[1], "local").catch(() => {})
+    return res.json({ ok: true })
+  } catch { return res.json({ ok: true }) }
+})
 
 /* Exchange a refresh token for a new access token (they expire after an hour). */
 app.post("/api/session/refresh", async (req, res) => {
@@ -1490,9 +1550,11 @@ app.get("/api/leads/:id/messages", async (req, res) => {
       .from("lead_messages")
       .select("id, sender_type, body, created_at, read_at, delivered_at")
       .eq("lead_id", id)
-      .order("created_at", { ascending: true })
+      .order("created_at", { ascending: false })
+      .limit(300) // the newest 300; a moving conversation is far shorter
 
     if (error) return res.status(500).json({ ok: false, error: "Failed to load messages" })
+    rows?.reverse() // oldest first on screen
 
     // Mark the counterparty's unread messages as read now that this
     // side has fetched the thread.
@@ -1556,7 +1618,7 @@ app.post("/api/leads/:id/messages", async (req, res) => {
     const { id } = req.params
     const { body } = req.body || {}
     const email = req.authEmail || (req.body || {}).email
-    const trimmedBody = String(body || "").trim()
+    const trimmedBody = String(body || "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim().slice(0, 2000)
     if (!id || !email || !trimmedBody) {
       return res.status(400).json({ ok: false, error: "Missing id, email, or message body" })
     }
@@ -2026,7 +2088,8 @@ app.post("/api/reviews", async (req, res) => {
       .single()
 
     if (error) {
-      return res.status(500).json({ ok: false, error: error.message || "Failed to save review" })
+      console.error("review save error:", error?.message)
+      return res.status(500).json({ ok: false, error: "Couldn't save your review. Please try again." })
     }
 
     // Update average rating in movers table
@@ -2138,8 +2201,8 @@ app.post("/api/update-password", async (req, res) => {
   try {
     const { email, currentPassword, newPassword } = req.body || {}
 
-    if (!email || !newPassword) {
-      return res.status(400).json({ ok: false, error: "Missing required fields" })
+    if (!email || !newPassword || !currentPassword) {
+      return res.status(400).json({ ok: false, error: "Enter your current password and a new one." })
     }
 
     if (newPassword.length < 8) {
@@ -2216,7 +2279,7 @@ app.post("/api/reset-password", async (req, res) => {
 
 /* ---------------------------- Upload logo ---------------------------- */
 
-app.post("/api/upload-logo", upload.single("file"), matchSignedInEmail, async (req, res) => {
+app.post("/api/upload-logo", upload.single("file"), realImage, matchSignedInEmail, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email)
     const file = req.file
@@ -2248,8 +2311,6 @@ app.post("/api/upload-logo", upload.single("file"), matchSignedInEmail, async (r
 
     await supabase.from("profiles").update({ logo_url: publicUrl, updated_at: new Date().toISOString() }).eq("email", email)
     await supabase.from("movers").update({ logo_url: publicUrl }).ilike("email", email)
-
-    console.log("✅ Logo saved:", publicUrl)
     return res.json({ ok: true, url: publicUrl })
   } catch (err) {
     console.error("/api/upload-logo error:", err)
@@ -2259,7 +2320,7 @@ app.post("/api/upload-logo", upload.single("file"), matchSignedInEmail, async (r
 
 /* ── Upload hero photo ── */
 
-app.post("/api/upload-hero", upload.single("file"), matchSignedInEmail, async (req, res) => {
+app.post("/api/upload-hero", upload.single("file"), realImage, matchSignedInEmail, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email)
     const file = req.file
@@ -2311,7 +2372,7 @@ app.post("/api/upload-hero", upload.single("file"), matchSignedInEmail, async (r
      alter table leads add column if not exists photo_urls text;
      alter table leads add column if not exists preferred_time text;
    (Stored as a JSON string, same pattern as movers.gallery_urls.) ── */
-app.post("/api/upload-request-photo", upload.single("file"), async (req, res) => {
+app.post("/api/upload-request-photo", upload.single("file"), realImage, async (req, res) => {
   try {
     const file = req.file
     if (!file) return res.status(400).json({ ok: false, error: "Missing file" })
@@ -2356,7 +2417,7 @@ app.post("/api/upload-request-photo", upload.single("file"), async (req, res) =>
      alter table movers add column if not exists gallery_urls text;
    (Stored as a JSON string, same pattern used for business_hours above —
    works with a plain text column, no jsonb migration required.) ── */
-app.post("/api/upload-gallery-photo", upload.single("file"), matchSignedInEmail, async (req, res) => {
+app.post("/api/upload-gallery-photo", upload.single("file"), realImage, matchSignedInEmail, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email)
     const file = req.file
@@ -2417,8 +2478,6 @@ app.post("/api/upload-gallery-photo", upload.single("file"), matchSignedInEmail,
       console.error("upload-gallery-photo update error:", updateError)
       return res.status(500).json({ ok: false, error: "Photo uploaded but failed to save to listing" })
     }
-
-    console.log("✅ Gallery photo added:", email, publicUrl)
     return res.json({ ok: true, url: publicUrl, gallery: updatedUrls })
   } catch (err) {
     console.error("/api/upload-gallery-photo error:", err)
@@ -2477,8 +2536,6 @@ app.post("/api/delete-gallery-photo", async (req, res) => {
     } catch (removeErr) {
       console.warn("Gallery storage file removal failed (non-fatal):", removeErr?.message)
     }
-
-    console.log("✅ Gallery photo deleted:", email, url)
     return res.json({ ok: true, gallery: updatedUrls })
   } catch (err) {
     console.error("/api/delete-gallery-photo error:", err)
@@ -2593,7 +2650,6 @@ app.get("/api/movers", async (req, res) => {
       })
       customerLat = coords.lat
       customerLng = coords.lng
-      console.log("Geocoded successfully:", customerLat, customerLng)
     } catch (geoErr) {
       console.warn("Customer geocode failed, falling back to text search:", geoErr.message)
       console.warn("Query was:", cityRaw, stateRaw, queryRaw)
@@ -2883,11 +2939,9 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
       .ilike("email", normalizeEmail(email))
 
     if (error) {
-      console.error("update-listing error:", error)
-      return res.status(500).json({ ok: false, error: error.message })
+      console.error("update-listing error:", error?.message)
+      return res.status(500).json({ ok: false, error: "Couldn't save your profile. Please try again." })
     }
-
-    console.log("✅ Updated movers listing for:", email)
     if (newName) await supabase.from("profiles").update({ business_name: newName }).ilike("email", normalizeEmail(email))
 
     // A mover just said they're insured. PackRocket doesn't verify this,
@@ -3314,6 +3368,7 @@ app.get("/api/route", async (req, res) => {
 /* ── Update account email ── */
 
 app.post("/api/update-email", async (req, res) => {
+  return res.status(410).json({ ok: false, code: "USE_SUPPORT", error: "To change your email, write to support@packrocket.co from your current address." })
   try {
     const { email, newEmail } = req.body || {}
     if (!email || !newEmail) {
@@ -3631,7 +3686,7 @@ app.post("/api/customer/update-profile", async (req, res) => {
 })
 
 /* ── Upload customer avatar ── */
-app.post("/api/customer/avatar", upload.single("file"), matchSignedInEmail, async (req, res) => {
+app.post("/api/customer/avatar", upload.single("file"), realImage, matchSignedInEmail, async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email)
     const file = req.file
@@ -4859,6 +4914,17 @@ app.put("/api/account/profile", async (req, res) => {
     }
     return res.json({ ok: true })
   } catch (err) { console.error("/api/account/profile PUT error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+app.post("/api/legal/accept", async (req, res) => {
+  try {
+    const me = await signedRole(req, res)
+    if (!me) return
+    const version = String(req.body?.version || "").slice(0, 20)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(version)) return res.status(400).json({ ok: false, error: "Unknown version" })
+    await supabase.from("legal_acceptance").upsert({ user_email: me.user.email, role: me.role, version }, { onConflict: "user_email,role,version", ignoreDuplicates: true })
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/legal/accept error:", err?.message); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
 
 // Notification and messaging settings for this account, on this side.
