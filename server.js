@@ -838,7 +838,7 @@ app.post("/api/leads", async (req, res) => {
     }
 
     // Tell the mover: a message in the app and an email. Neither can undo the saved request.
-    await notifyInApp(moverEmail, "new_request", "New moving request!", "A customer is interested in your services. Tap to review their request.")
+    await notifyInApp(moverEmail, "new_request", "New moving request!", "A customer is interested in your services. Tap to review their request.", `/job/${leadId}`)
     let providerId = null
     try {
       const open = `${process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"}/open/job/${leadId}`
@@ -1476,6 +1476,9 @@ app.post("/api/leads/:id/messages", async (req, res) => {
 
     // Bump sent_status so mover-side lead lists reflect an active thread.
     await supabase.from("leads").update({ sent_status: "sent" }).eq("id", id)
+    const preview = trimmedBody.length > 90 ? trimmedBody.slice(0, 87) + "…" : trimmedBody
+    if (senderType === "mover") sendPush(lead.customer_email, `Message from ${moverName}`, preview, `/request/${id}`)
+    else sendPush(moverEmail, `Message from ${String(lead.customer_name || "your customer").split(" ")[0]}`, preview, `/job/${id}`)
 
     // Email the OTHER party so nobody has to keep the app open to
     // know they got a reply — mover replies email the customer,
@@ -1585,6 +1588,7 @@ app.post("/api/leads/:id/offer", async (req, res) => {
     }
     const { error } = await supabase.from("leads").update(update).eq("id", lead.id)
     if (error) return res.status(500).json({ ok: false, error: "Couldn't save the offer" })
+    sendPush(lead.customer_email, `${moverName} sent you a price`, "Tap to see their offer for your move.", `/request/${lead.id}`)
     await notify(lead.customer_email, `${moverName} can take your move`,
       `${moverName} answered your PackRocket request for ${lead.move_date}.\n\n` +
       `Price: ${pricing === "hourly" ? `${usd(r)} an hour, about ${h} hours (about ${usd(t)})` : `${usd(t)} fixed`}\n` +
@@ -1607,6 +1611,7 @@ app.post("/api/leads/:id/decline", async (req, res) => {
       return res.status(409).json({ ok: false, error: `This request is already ${lead.status}.` })
     }
     await supabase.from("leads").update({ status: "declined", decided_at: new Date().toISOString() }).eq("id", lead.id)
+    sendPush(lead.customer_email, `${moverName} can't take your move`, "Tap to find another mover.", `/request/${lead.id}`)
     await notify(lead.customer_email, `${moverName} can't take your move`,
       `${moverName} isn't available for your move on ${lead.move_date}. Open PackRocket to ask another mover.\n\n– The PackRocket Team`)
     return res.json({ ok: true, status: "declined" })
@@ -1633,6 +1638,7 @@ app.post("/api/leads/:id/book", async (req, res) => {
     try {
       await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I booked you for ${prettyMoveDate(lead.move_date)}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }])
     } catch {}
+    sendPush(moverEmail, "You're booked!", `${String(lead.customer_name || "A customer").split(" ")[0]} booked you for ${prettyMoveDate(lead.move_date)}.`, `/job/${lead.id}`)
     await notify(moverEmail, `Booked: ${lead.customer_name} on ${lead.move_date}`,
       `${lead.customer_name} booked ${moverName} for ${lead.move_date} at ${usd(lead.offer_total)}.\n\n` +
       `Phone: ${lead.customer_phone}\nMessage them in the PackRocket app.\n\n– The PackRocket Team`)
@@ -1653,6 +1659,7 @@ app.post("/api/leads/:id/cancel", async (req, res) => {
       return res.status(409).json({ ok: false, error: `This request is already ${lead.status}.` })
     }
     await supabase.from("leads").update({ status: "cancelled", decided_at: new Date().toISOString() }).eq("id", lead.id)
+    sendPush(moverEmail, "A move was canceled", `${String(lead.customer_name || "A customer").split(" ")[0]} canceled the move on ${prettyMoveDate(lead.move_date)}.`, `/job/${lead.id}`)
     await notify(moverEmail, `Canceled: ${lead.customer_name} on ${lead.move_date}`,
       `${lead.customer_name} canceled their ${lead.status === "booked" ? "booking" : "request"} for ${lead.move_date}. That day is open again.\n\n– The PackRocket Team`)
     return res.json({ ok: true, status: "cancelled" })
@@ -4188,7 +4195,49 @@ async function notifyMoverReview({ email, businessName, phoneE164, zipCode }) {
 }
 
 // A message inside the app (and, once push is set up, on the phone's lock screen).
-async function notifyInApp(email, kind, title, body) {
+/* -------------------- Push notifications --------------------
+   Phones register an Expo push token after the person allows notifications. Sending goes
+   through Expo's push service, which hands it to Apple. Tokens Apple says are dead are removed.
+   ------------------------------------------------------- */
+async function sendPush(email, title, body, url) {
+  try {
+    if (!email) return
+    const { data: rows } = await supabase.from("push_tokens").select("token").ilike("user_email", normalizeEmail(email))
+    const tokens = (rows || []).map((r) => r.token).filter((t) => /^ExponentPushToken\[.+\]$|^ExpoPushToken\[.+\]$/.test(t))
+    if (!tokens.length) return
+    const r = await fetch("https://exp.host/--/api/v2/push/send", {
+      method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(tokens.map((to) => ({ to, title, body, sound: "default", data: url ? { url } : {} }))),
+      signal: AbortSignal.timeout(8000),
+    })
+    const j = await r.json().catch(() => ({}))
+    const dead = (j.data || []).map((t, i) => (t?.details?.error === "DeviceNotRegistered" ? tokens[i] : null)).filter(Boolean)
+    if (dead.length) await supabase.from("push_tokens").delete().in("token", dead)
+  } catch (e) { console.error("Push failed (non-fatal):", e?.message) }
+}
+
+app.post("/api/push/register", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const token = String(req.body?.token || "")
+    if (!/^Expo(nent)?PushToken\[[^\]]{10,200}\]$/.test(token)) return res.status(400).json({ ok: false, error: "That isn't a push token." })
+    // One phone, one account at a time: the token moves to whoever is signed in now.
+    await supabase.from("push_tokens").upsert({ token, user_email: user.email, platform: req.body?.platform === "android" ? "android" : "ios", updated_at: new Date().toISOString() }, { onConflict: "token" })
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/push/register error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.post("/api/push/unregister", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    const token = String(req.body?.token || "")
+    if (user && token) await supabase.from("push_tokens").delete().eq("token", token).ilike("user_email", user.email)
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/push/unregister error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+async function notifyInApp(email, kind, title, body, url) {
+  sendPush(email, title, body, url)
   try { await supabase.from("notifications").insert([{ user_email: normalizeEmail(email), kind, title, body }]) }
   catch (e) { console.error("Notification save failed:", e?.message) }
 }
@@ -4338,7 +4387,7 @@ app.post("/api/admin/mover-review", express.urlencoded({ extended: false }), asy
     await supabase.from("profiles").update({ approval_status: approve ? "approved" : "rejected" }).ilike("email", m.email)
     if (approve && !m.listed) {
       const title = "You're approved!", body = "Your business is now listed on PackRocket. Customers can discover your services and send you moving requests."
-      await notifyInApp(m.email, "mover_approved", title, body)
+      await notifyInApp(m.email, "mover_approved", title, body, "/pro")
       resend.emails.send({
         from: "PackRocket <noreply@packrocket.co>",
         to: [normalizeEmail(m.email)],
