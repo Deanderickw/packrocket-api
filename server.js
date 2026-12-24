@@ -279,9 +279,11 @@ async function upsertSupabaseMoverFromProfile(profileRow) {
       zip,
       plan,
       service_radius_miles: radius,
-      logo_url: logoUrl || null,
-      starting_price: startingPrice,
     }
+    // Only fill these from the profile when it has them. Movers set pricing and their logo in the
+    // app (straight on this row), and an empty profile value must never erase those.
+    if (logoUrl) moverData.logo_url = logoUrl
+    if (startingPrice !== null && startingPrice !== undefined && startingPrice !== "") moverData.starting_price = startingPrice
 
     if (lat !== null) moverData.lat = lat
     if (lng !== null) moverData.lng = lng
@@ -372,6 +374,9 @@ function mapMoverToAirtableShape(mover) {
       Insurance: mover.insurance_status || "",
       ["Truck Color"]: mover.truck_color || "",
       ["Truck Font"]: mover.truck_font || "",
+      ["Truck Look"]: mover.truck_look || (["logo", "crew"].includes(mover.truck_font) ? mover.truck_font : "letters"),
+      // Set by PackRocket after its own checks. Approval alone doesn't make a mover verified.
+      ["PackRocket Verified"]: mover.verified === true,
       ["Truck Line 1"]: mover.truck_line1 || "",
       ["Truck Line 2"]: mover.truck_line2 || "",
       _distanceMiles: mover._distanceMiles ?? null,
@@ -2598,12 +2603,14 @@ app.post("/api/update-listing", async (req, res) => {
      truck_font,
      truck_line1,
      truck_line2,
+     truck_look,
+     business_name,
    } = req.body || {}
 
     if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
 
     const updates = {}
-    if (description !== undefined && description !== "") updates.description = description
+    if (description !== undefined) updates.description = String(description || "").slice(0, 2000)
     if (features !== undefined) updates.features = Array.isArray(features) ? features.join(",") : features
     if (service_areas !== undefined && service_areas !== "") updates.service_areas = service_areas
     if (services !== undefined) updates.services = Array.isArray(services) ? services.join(",") : services
@@ -2623,7 +2630,7 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
     }
 
     if (pricing_type !== undefined) {
-      if (!["hourly", "start", "quote"].includes(pricing_type)) return res.status(400).json({ ok: false, error: "pricing_type must be hourly, start or quote" })
+      if (!["hourly", "start", "quote", "custom"].includes(pricing_type)) return res.status(400).json({ ok: false, error: "Pick how you price: hourly, starting price, free quote or custom quote." })
       updates.pricing_type = pricing_type
     }
     const money = (v) => (v === null || v === "" ? null : Number(v))
@@ -2657,6 +2664,18 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
       if (clean.length > 14) return res.status(400).json({ ok: false, error: "Each line on the truck can be up to 14 characters." })
       updates[key] = clean || null
     }
+    // What shows on the card (truck with lettering, truck with logo, or crew photo). Kept apart from
+    // the lettering style, so switching looks never loses the style a mover picked.
+    if (truck_look !== undefined) {
+      if (!["letters", "logo", "crew"].includes(truck_look)) return res.status(400).json({ ok: false, error: "Pick lettering, logo or crew photo." })
+      updates.truck_look = truck_look
+    }
+    let newName = null
+    if (business_name !== undefined) {
+      newName = String(business_name || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 80)
+      if (newName.length < 2) return res.status(400).json({ ok: false, error: "Enter your business name." })
+      updates.name = newName
+    }
     let insuranceNowInsured = false
     if (insurance_status !== undefined) {
       const v = insurance_status || null
@@ -2678,6 +2697,7 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
     }
 
     console.log("✅ Updated movers listing for:", email)
+    if (newName) await supabase.from("profiles").update({ business_name: newName }).ilike("email", normalizeEmail(email))
 
     // A mover just said they're insured. PackRocket doesn't verify this,
     // but the team gets a heads-up so they can take a look.
@@ -4173,20 +4193,41 @@ const crypto = require("crypto")
 const ADMIN_TO = () => process.env.ADMIN_EMAIL || "support@packrocket.co"
 const approvalSig = (id) => crypto.createHmac("sha256", process.env.CRON_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "packrocket").update("approve:" + id).digest("hex").slice(0, 32)
 
-// Emails PackRocket a new mover to look over, with one-tap approve links.
+// Emails PackRocket a new mover to look over. The links open a page with Approve and Don't approve
+// buttons; nothing changes until a button is pressed, so email link scanners can't approve anyone.
+// Links are signed with a server secret, so only someone with the email can use them.
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]))
+const reviewLink = (id) => `${process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"}/api/admin/mover-review?id=${id}&sig=${approvalSig(id + ":review")}`
 async function notifyMoverReview({ email, businessName, phoneE164, zipCode }) {
   try {
-    const { data: mover } = await supabase.from("movers").select("id").ilike("email", email).maybeSingle()
+    const { data: mover } = await supabase.from("movers").select("id, name, city, state, zip, created_at, insurance_status").ilike("email", email).maybeSingle()
     if (!mover?.id) return
-    const base = process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"
-    const link = (act) => `${base}/api/admin/mover-review?id=${mover.id}&act=${act}&sig=${approvalSig(mover.id + ":" + act)}`
+    const { data: prof } = await supabase.from("profiles").select("full_name, created_at").ilike("email", email).maybeSingle()
+    const when = new Date(prof?.created_at || mover.created_at || Date.now()).toLocaleString("en-US", { timeZone: "America/Chicago", dateStyle: "medium", timeStyle: "short" })
+    const rows = [
+      ["Business", businessName || mover.name || "-"],
+      ["Owner", prof?.full_name || "-"],
+      ["Email", email],
+      ["Phone", phoneE164 ? phoneE164.replace(/^\+1(\d{3})(\d{3})(\d{4})$/, "($1) $2-$3") : "-"],
+      ["Location", [mover.city, mover.state].filter(Boolean).join(", ") + (zipCode || mover.zip ? ` ${zipCode || mover.zip}` : "") || "-"],
+      ["Registered", `${when} (Central)`],
+      ["Status", "Pending approval. Not shown to customers yet."],
+      ["Insurance", mover.insurance_status === "insured" ? "Says they're insured (not checked)" : mover.insurance_status === "on_request" ? "Will show it on arrival" : "Not set yet"],
+    ]
     await resend.emails.send({
       from: "PackRocket <noreply@packrocket.co>",
       to: [ADMIN_TO()],
-      subject: `New mover to review: ${businessName || email}`,
-      text: `${businessName || "A mover"} joined PackRocket.\n\nEmail: ${email}\nPhone: ${phoneE164 || "-"}\nZIP: ${zipCode || "-"}\n\nThey can set up their profile now. Customers in the app can't see them until you approve.\n\nApprove: ${link("approve")}\nDon't approve: ${link("reject")}\n`,
+      subject: `New mover to review: ${businessName || mover.name || email}`,
+      text: `A new mover joined PackRocket and is waiting for approval.\n\n${rows.map(([k, v]) => `${k}: ${v}`).join("\n")}\n\nReview and approve: ${reviewLink(mover.id)}\n`,
+      html: `<p>A new mover joined PackRocket and is waiting for approval.</p><table cellpadding="6" style="border-collapse:collapse">${rows.map(([k, v]) => `<tr><td style="color:#555">${esc(k)}</td><td><b>${esc(v)}</b></td></tr>`).join("")}</table><p><a href="${reviewLink(mover.id)}" style="display:inline-block;padding:12px 22px;background:#00853E;color:#fff;border-radius:10px;text-decoration:none;font-weight:700">Review this mover</a></p>`,
     })
   } catch (e) { console.error("Admin review email failed:", e?.message) }
+}
+
+// A message inside the app (and, once push is set up, on the phone's lock screen).
+async function notify(email, kind, title, body) {
+  try { await supabase.from("notifications").insert([{ user_email: normalizeEmail(email), kind, title, body }]) }
+  catch (e) { console.error("Notification save failed:", e?.message) }
 }
 
 async function signedInUser(req) {
@@ -4298,29 +4339,72 @@ app.post("/api/account/delete", async (req, res) => {
 })
 
 // The links in the review email. Approving lists the mover in the app and tells them.
+const reviewPage = (title, inner) => `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><body style="font-family:-apple-system,system-ui,sans-serif;max-width:520px;margin:0 auto;padding:28px;color:#10261A"><h2 style="margin-top:0">${esc(title)}</h2>${inner}</body>`
+const sigOk = (id, purpose, sig) => { const want = approvalSig(id + ":" + purpose); return !!id && typeof sig === "string" && sig.length === want.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want)) }
+
+// Opening the email link only shows the mover and the buttons.
 app.get("/api/admin/mover-review", async (req, res) => {
   try {
-    const id = String(req.query.id || ""), act = req.query.act === "reject" ? "reject" : "approve"
-    const sig = String(req.query.sig || "")
-    const want = approvalSig(id + ":" + act)
-    if (!id || sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) return res.status(404).send("Not found")
-    const { data: mover } = await supabase.from("movers").select("id, name, email").eq("id", id).maybeSingle()
-    if (!mover) return res.status(404).send("Not found")
-    await supabase.from("movers").update({ listed: act === "approve" }).eq("id", id)
-    await supabase.from("profiles").update({ approval_status: act === "approve" ? "approved" : "rejected" }).ilike("email", mover.email)
-    if (act === "approve") {
+    const id = String(req.query.id || "")
+    // Links in emails sent before this page existed (…&act=approve) still work: they open this page.
+    const old = ["approve", "reject"].includes(req.query.act) && sigOk(id, req.query.act, String(req.query.sig || ""))
+    const sig = old ? approvalSig(id + ":review") : String(req.query.sig || "")
+    if (!sigOk(id, "review", sig)) return res.status(404).send("Not found")
+    const { data: m } = await supabase.from("movers").select("id, name, email, city, state, zip, phone, listed, verified").eq("id", id).maybeSingle()
+    if (!m) return res.status(404).send("Not found")
+    const btn = (act, label, color) => `<form method="post" style="margin:0 0 10px"><input type="hidden" name="id" value="${esc(m.id)}"><input type="hidden" name="sig" value="${esc(sig)}"><input type="hidden" name="act" value="${act}"><button style="width:100%;padding:14px;border:0;border-radius:12px;font-size:17px;font-weight:700;color:#fff;background:${color}">${esc(label)}</button></form>`
+    const state = m.listed ? "Approved and shown to customers" : "Waiting for approval"
+    res.set("content-type", "text/html").send(reviewPage(m.name || "Mover", `<p>${esc(m.email)}<br>${esc(m.phone || "")}<br>${esc([m.city, m.state].filter(Boolean).join(", "))} ${esc(m.zip || "")}</p><p><b>${esc(state)}</b>${m.verified ? " · PackRocket verified" : ""}</p>${m.listed ? btn("reject", "Take off PackRocket", "#B3261E") : btn("approve", "Approve and list", "#00853E") + btn("reject", "Don't approve", "#B3261E")}${m.verified ? "" : btn("verify", "Mark as PackRocket verified", "#10261A")}<p style="color:#555;font-size:14px">Verified shows a badge on their card. Use it only after you've checked their business.</p>`))
+  } catch (err) { console.error("GET /api/admin/mover-review error:", err); return res.status(500).send("Something went wrong") }
+})
+
+// Pressing a button does the change. Only the signed link from PackRocket's email can do this;
+// movers can't approve or verify themselves.
+app.post("/api/admin/mover-review", express.urlencoded({ extended: false }), async (req, res) => {
+  try {
+    const id = String(req.body?.id || ""), sig = String(req.body?.sig || ""), act = String(req.body?.act || "")
+    if (!sigOk(id, "review", sig) || !["approve", "reject", "verify"].includes(act)) return res.status(404).send("Not found")
+    const { data: m } = await supabase.from("movers").select("id, name, email, listed").eq("id", id).maybeSingle()
+    if (!m) return res.status(404).send("Not found")
+    if (act === "verify") {
+      await supabase.from("movers").update({ verified: true }).eq("id", id)
+      return res.set("content-type", "text/html").send(reviewPage("Marked as verified", `<p>${esc(m.name)} now shows the PackRocket verified badge.</p>`))
+    }
+    const approve = act === "approve"
+    await supabase.from("movers").update({ listed: approve }).eq("id", id)
+    await supabase.from("profiles").update({ approval_status: approve ? "approved" : "rejected" }).ilike("email", m.email)
+    if (approve && !m.listed) {
+      const title = "You're approved!", body = "Your business is now listed on PackRocket. Customers can discover your services and send you moving requests."
+      await notify(m.email, "mover_approved", title, body)
       resend.emails.send({
         from: "PackRocket <noreply@packrocket.co>",
-        to: [normalizeEmail(mover.email)],
-        subject: "You're live on PackRocket 🚛",
-        text: `Hi ${mover.name},\n\nYour profile is approved. Customers near you can now see your truck and send you requests in the PackRocket app.\n\nTip: movers with 3 or more real photos get a "real photos" tag on their card.\n\n– The PackRocket Team`,
+        to: [normalizeEmail(m.email)],
+        subject: "You're approved on PackRocket",
+        text: `Hi ${m.name},\n\n${title} ${body}\n\nTip: movers with 3 or more real photos get a "real photos" tag on their card.\n\n– PackRocket`,
+        html: `<p>Hi ${esc(m.name)},</p><p><b>${title}</b> ${body}</p><p>Tip: movers with 3 or more real photos get a "real photos" tag on their card.</p><p>– PackRocket</p>`,
       }).catch((e) => console.error("Approved email failed:", e?.message))
     }
-    res.set("content-type", "text/html").send(`<!doctype html><meta name="viewport" content="width=device-width"><body style="font-family:system-ui;padding:32px"><h2>${act === "approve" ? "Approved" : "Not approved"}: ${String(mover.name).replace(/[<>&"]/g, "")}</h2><p>${act === "approve" ? "They're now visible in the app and got a \u201cYou're live\u201d email." : "They stay hidden from customers."}</p></body>`)
-  } catch (err) {
-    console.error("/api/admin/mover-review error:", err)
-    return res.status(500).send("Something went wrong")
-  }
+    return res.set("content-type", "text/html").send(reviewPage(approve ? "Approved" : "Not approved", `<p>${esc(m.name)} ${approve ? "is now listed. They got an email and a message in the app." : "is not shown to customers."}</p>`))
+  } catch (err) { console.error("POST /api/admin/mover-review error:", err); return res.status(500).send("Something went wrong") }
+})
+
+// A person's in-app messages, newest first.
+app.get("/api/notifications", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data } = await supabase.from("notifications").select("id, kind, title, body, read_at, created_at").ilike("user_email", user.email).order("created_at", { ascending: false }).limit(30)
+    return res.json({ ok: true, notifications: data || [] })
+  } catch (err) { console.error("/api/notifications error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.post("/api/notifications/read", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).filter((x) => /^[0-9a-f-]{36}$/i.test(String(x))).slice(0, 50)
+    if (ids.length) await supabase.from("notifications").update({ read_at: new Date().toISOString() }).ilike("user_email", user.email).in("id", ids).is("read_at", null)
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/notifications/read error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
 
 // Report a mover, a message, a review or a customer. Apple requires a way to do this.
