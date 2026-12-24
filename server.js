@@ -241,17 +241,19 @@ async function upsertSupabaseMoverFromProfile(profileRow) {
     if (!email) return
 
     const name    = profileRow.business_name || profileRow.full_name || "Mover"
-    const city    = profileRow.city  || ""
-    const state   = profileRow.state || ""
     const zip     = profileRow.zip   || ""
+    // New movers give only a ZIP. Fill in their city, state and map spot from it (bundled ZIP list,
+    // no network), so they show up in city searches and on the map right away.
+    const fromZip = /^\d{5}$/.test(zip) ? require("zipcodes").lookup(zip) : null
+    const city    = profileRow.city  || (fromZip ? String(fromZip.city).replace(/\b\w/g, (c) => c.toUpperCase()) : "")
+    const state   = profileRow.state || fromZip?.state || ""
     const plan    = profileRow.plan  || "Free"
     const logoUrl = profileRow.logo_url || ""
     const startingPrice = profileRow.starting_price || null
     const radius  = profileRow.service_radius_miles ?? 50
 
-    let lat = profileRow.lat ?? null
-    let lng = profileRow.lng ?? null
-
+    let lat = profileRow.lat ?? fromZip?.latitude ?? null
+    let lng = profileRow.lng ?? fromZip?.longitude ?? null
     if ((city || state || zip) && (!lat || !lng)) {
       try {
         const coords = await geocodeMoverAddress({ city, state, zip })
@@ -340,6 +342,11 @@ function mapMoverToAirtableShape(mover) {
       Services: mover.services
         ? String(mover.services).split(",").map((s) => s.trim()).filter(Boolean)
         : [],
+      // Service categories the mover picked in the app (ids shared with the app's list).
+      ["Service IDs"]: Array.isArray(mover.service_ids) ? mover.service_ids : null,
+      // How a place search found this mover: their service area, their radius, or a wider look.
+      ["Coverage"]: mover._coverage || "",
+      ["Distance Miles"]: mover._distanceMiles ?? null,
       Plan: mover.plan || "Free",
       Badge: mover.badge || "",
      ["Business Hours"]: mover.business_hours || "",
@@ -2364,6 +2371,7 @@ app.get("/api/movers", async (req, res) => {
     // The app sends listed=1 so it only shows movers PackRocket has approved.
     // With all=1 and no place, it gets every listed mover (the app's first look).
     const listedOnly = req.query.listed === "1"
+    const within = Math.min(250, Math.max(0, Number(req.query.within) || 0))
     if (!qRaw && req.query.all === "1") {
       let q = supabase.from("movers").select("*").limit(200)
       if (listedOnly) q = q.eq("listed", true)
@@ -2376,7 +2384,12 @@ app.get("/api/movers", async (req, res) => {
     let customerLat = null
     let customerLng = null
     const customerCity = (cityRaw || queryRaw).toLowerCase().trim()
-try {
+    // A ZIP or "City, ST" is found in the bundled US list first: instant and always available.
+    const zipHit = /^\d{5}$/.test(queryRaw) ? require("zipcodes").lookup(queryRaw) : null
+    const cityHit = !zipHit && /^[^,]+,\s*[A-Za-z]{2}$/.test(queryRaw) ? findCity(queryRaw.split(",")[0], queryRaw.split(",")[1]) : null
+    if (zipHit) { customerLat = zipHit.latitude; customerLng = zipHit.longitude }
+    else if (cityHit) { customerLat = cityHit.lat; customerLng = cityHit.lng }
+    if (customerLat === null) try {
       const coords = await geocodeMoverAddress({
         city:  cityRaw  || queryRaw,
         state: stateRaw || "",
@@ -2415,20 +2428,26 @@ try {
         }
 
         const dist = haversineMiles(customerLat, customerLng, moverLat, moverLng)
-        if (dist > moverRadius) continue
-
-        const exactCity = (mover.city || "").toLowerCase().trim() === customerCity
-        scored.push({ mover, dist, exactCity })
+        // Covered if the customer is near a town the mover lists, or inside the mover's radius.
+        // "within" lets a customer look farther; those movers are marked as farther out.
+        const towns = Array.isArray(mover.service_area_cache?.points) ? mover.service_area_cache.points : []
+        const nearTown = towns.some((t) => isFinite(t.lat) && haversineMiles(customerLat, customerLng, t.lat, t.lng) <= 12)
+        const coverage = nearTown ? "area" : dist <= moverRadius ? "radius" : dist <= within ? "farther" : null
+        if (!coverage) continue
+        const exactCity = (mover.city || "").toLowerCase().trim() === customerCity.split(",")[0].trim()
+        scored.push({ mover, dist, exactCity, coverage })
       }
 
+      const far = (x) => (x.coverage === "farther" ? 1 : 0)
       scored.sort((a, b) => {
+        if (far(a) !== far(b)) return far(a) - far(b)
         if (a.exactCity !== b.exactCity) return a.exactCity ? -1 : 1
         return a.dist - b.dist
       })
-
-      const records = scored.map(({ mover, dist }) =>
+      const records = scored.map(({ mover, dist, coverage }) =>
         mapMoverToAirtableShape({
           ...mover,
+          _coverage: coverage || "",
           _distanceMiles: isFinite(dist) ? Math.round(dist * 10) / 10 : null,
         })
       )
@@ -3974,6 +3993,122 @@ async function ownMover(req) {
   if (!m) return { status: 404, body: { ok: false, code: "NO_MOVER_PROFILE", error: "We couldn't find your mover profile. Finish setting it up first." } }
   return { m }
 }
+
+/* -------------------- App passwords --------------------
+   The app resets passwords with a 6-digit code sent by email (no website or app links needed),
+   and changes them only for a signed-in person who types their current password. Accounts that
+   only use Sign in with Apple or Google have no password; they're told so instead.
+   ------------------------------------------------------- */
+const resetTries = new Map() // email -> { n, until }
+// A throwaway auth client for checking a code or password, so no session is kept between requests.
+const freshAuth = () => createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false, autoRefreshToken: false } })
+const passwordOk = (pw) => typeof pw === "string" && pw.length >= 8 && pw.length <= 72 && /[A-Za-z]/.test(pw) && /\d/.test(pw)
+const PASSWORD_RULE = "Use at least 8 characters, with a letter and a number."
+async function userByEmail(email) {
+  const { data: prof } = await supabase.from("profiles").select("id").eq("email", email).maybeSingle()
+  let id = prof?.id
+  if (!id) { const { data: c } = await supabase.from("customers").select("id").eq("email", email).maybeSingle(); id = c?.id }
+  if (!id) return null
+  const { data } = await supabase.auth.admin.getUserById(id)
+  return data?.user || null
+}
+const providersOf = (u) => [...new Set([...(u?.app_metadata?.providers || []), ...(u?.identities || []).map((i) => i.provider)])]
+
+app.post("/api/app/forgot-password", async (req, res) => {
+  // Always answers the same way, so this can't be used to find out who has an account.
+  const done = () => res.json({ ok: true, message: "If that email has a PackRocket account, we sent it a code." })
+  try {
+    const email = normalizeEmail(req.body?.email)
+    if (!email || !email.includes("@")) return res.status(400).json({ ok: false, error: "Enter the email you signed up with." })
+    const u = await userByEmail(email)
+    if (!u) return done()
+    const providers = providersOf(u)
+    if (!providers.includes("email")) {
+      const via = providers.includes("apple") ? "Apple" : providers.includes("google") ? "Google" : "Apple or Google"
+      await resend.emails.send({ from: "PackRocket <noreply@packrocket.co>", to: [email], subject: "How to sign in to PackRocket",
+        text: `Hi,\n\nSomeone asked to reset the password for this PackRocket account. Your account doesn't use a password: you sign in with ${via}.\n\nOpen PackRocket and tap "Continue with ${via}".\n\nIf you didn't ask, you can ignore this email.\n\n– PackRocket` }).catch((e) => console.error("Reset email failed:", e?.message))
+      return done()
+    }
+    const { data, error } = await supabase.auth.admin.generateLink({ type: "recovery", email })
+    const code = data?.properties?.email_otp
+    if (error || !code) { console.error("Reset code failed:", error?.message); return done() }
+    resetTries.delete(email)
+    await resend.emails.send({ from: "PackRocket <noreply@packrocket.co>", to: [email], subject: `Your PackRocket code: ${code}`,
+      text: `Hi,\n\nYour code to reset your PackRocket password is:\n\n${code}\n\nType it in the app. It works for 1 hour.\n\nIf you didn't ask for this, you can ignore this email. Your password won't change.\n\n– PackRocket`,
+      html: `<p>Hi,</p><p>Your code to reset your PackRocket password is:</p><p style="font-size:28px;font-weight:700;letter-spacing:4px">${code}</p><p>Type it in the app. It works for 1 hour.</p><p>If you didn't ask for this, you can ignore this email. Your password won't change.</p><p>– PackRocket</p>` })
+    return done()
+  } catch (err) { console.error("/api/app/forgot-password error:", err); return done() }
+})
+
+app.post("/api/app/reset-password", async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body?.email), code = String(req.body?.code || "").replace(/\s/g, ""), pw = req.body?.newPassword
+    if (!email || !/^\d{6,10}$/.test(code)) return res.status(400).json({ ok: false, error: "Enter the code from the email." })
+    if (!passwordOk(pw)) return res.status(400).json({ ok: false, error: PASSWORD_RULE })
+    const t = resetTries.get(email) || { n: 0, until: 0 }
+    if (t.n >= 5 && Date.now() < t.until) return res.status(429).json({ ok: false, error: "Too many tries. Ask for a new code in a few minutes." })
+    const { data, error } = await freshAuth().auth.verifyOtp({ email, token: code, type: "recovery" })
+    if (error || !data?.user) {
+      resetTries.set(email, { n: t.n + 1, until: Date.now() + 10 * 60 * 1000 })
+      return res.status(400).json({ ok: false, code: "BAD_CODE", error: "That code didn't work. Check it, or ask for a new one." })
+    }
+    resetTries.delete(email)
+    const { error: upErr } = await supabase.auth.admin.updateUserById(data.user.id, { password: pw })
+    if (upErr) return res.status(500).json({ ok: false, error: "We couldn't save your new password. Please try again." })
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/app/reset-password error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// Whether the signed-in account has a password, so the app can offer the right option.
+app.get("/api/account/security", async (req, res) => {
+  try {
+    const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)
+    const { data } = m ? await supabase.auth.getUser(m[1]) : { data: null }
+    if (!data?.user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data: full } = await supabase.auth.admin.getUserById(data.user.id)
+    const providers = providersOf(full?.user || data.user)
+    return res.json({ ok: true, hasPassword: providers.includes("email"), providers })
+  } catch (err) { console.error("/api/account/security error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// Change password: signed in, and the current password must be right.
+app.post("/api/account/password", async (req, res) => {
+  try {
+    const m = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i)
+    const { data } = m ? await supabase.auth.getUser(m[1]) : { data: null }
+    const user = data?.user
+    if (!user?.email) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { currentPassword, newPassword } = req.body || {}
+    if (!passwordOk(newPassword)) return res.status(400).json({ ok: false, error: PASSWORD_RULE })
+    if (currentPassword === newPassword) return res.status(400).json({ ok: false, error: "Pick a password that's different from your current one." })
+    const { error: checkErr } = await freshAuth().auth.signInWithPassword({ email: user.email, password: String(currentPassword || "") })
+    if (checkErr) return res.status(400).json({ ok: false, code: "WRONG_PASSWORD", error: "Your current password isn't right." })
+    const { error: upErr } = await supabase.auth.admin.updateUserById(user.id, { password: newPassword })
+    if (upErr) return res.status(500).json({ ok: false, error: "We couldn't save your new password. Please try again." })
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/account/password error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// The services a mover offers, by category id. The ids come from the app's one shared list.
+app.get("/api/mover/services", async (req, res) => {
+  try {
+    const { m, status, body } = await ownMover(req)
+    if (!m) return res.status(status).json(body)
+    const { data } = await supabase.from("movers").select("service_ids, services").eq("id", m.id).maybeSingle()
+    return res.json({ ok: true, ids: data?.service_ids ?? null, legacy: data?.services || "" })
+  } catch (err) { console.error("GET /api/mover/services error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.put("/api/mover/services", async (req, res) => {
+  try {
+    const { m, status, body } = await ownMover(req)
+    if (!m) return res.status(status).json(body)
+    const ids = [...new Set((Array.isArray(req.body?.ids) ? req.body.ids : []).map((x) => String(x).trim().toLowerCase()))]
+    if (ids.length > 30 || ids.some((x) => !/^[a-z][a-z-]{1,30}$/.test(x))) return res.status(400).json({ ok: false, error: "Those services don't look right. Pick them from the list." })
+    const { error } = await supabase.from("movers").update({ service_ids: ids }).eq("id", m.id)
+    if (error) { console.error("Save services failed:", error); return res.status(500).json({ ok: false, error: "We couldn't save that. Please try again." }) }
+    return res.json({ ok: true, ids })
+  } catch (err) { console.error("PUT /api/mover/services error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
 
 // A mover's service areas, for editing in the app.
 app.get("/api/mover/service-areas", async (req, res) => {
