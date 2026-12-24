@@ -777,176 +777,125 @@ app.post("/api/leads", async (req, res) => {
       return res.status(404).json({ ok: false, error: "Mover not found or missing email" })
     }
 
-    let leadId = null
-    if (supabaseMoverId) {
-      const { data: leadRow, error: leadErr } = await supabase
-        .from("leads")
-        .insert([{
-          mover_id: supabaseMoverId,
-          customer_name: customerName,
-          customer_phone: customerPhone,
-          customer_email: customerEmail || null,
-          move_date: moveDate,
-          pickup_address: pickupAddress || null,
-          dropoff_address: dropoffAddress || null,
-          home_size: homeSize || null,
-          notes: notes || null,
-          photo_urls: JSON.stringify(
-            Array.isArray(photoUrls) ? photoUrls.filter(Boolean) : []
-          ),
-          preferred_time: preferredTime || null,
-          sent_status: "pending",
-          // The app's item list, e.g. { "sofa": 1, "box": 20 }. Only whole numbers 0-500 are kept.
-          items: items && typeof items === "object" && !Array.isArray(items)
-            ? Object.fromEntries(Object.entries(items).filter(([k, v]) => /^[a-z_]{1,30}$/.test(k) && Number.isInteger(v) && v >= 0 && v <= 500).slice(0, 60))
-            : null,
-        }])
-        .select("id")
-        .single()
-      if (leadErr) console.error("Lead insert error:", leadErr?.message)
-      else leadId = leadRow?.id
+    // A request must be saved to the mover's account before anyone is told it was sent.
+    if (!supabaseMoverId) {
+      console.error("/api/leads: mover has no account to receive requests:", moverId, moverEmail)
+      return res.status(409).json({ ok: false, code: "MOVER_CANNOT_RECEIVE", error: "This mover can't take requests in the app yet. Please pick another mover." })
     }
 
-    // Seed the message thread with the customer's opening note, if any,
-    // so the mover's in-app conversation view has the original request
-    // as the first bubble (mirrors what's in the notification email).
-    if (leadId && notes) {
-      try {
-        await supabase.from("lead_messages").insert([{
-          lead_id: leadId,
-          sender_type: "customer",
-          body: notes,
-        }])
-      } catch (threadErr) {
-        console.error("Thread seed error (non-fatal):", threadErr?.message)
-      }
+    // The same request sent twice in a row (a double tap, a retry after a slow network) is one request.
+    const since = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+    const { data: dupe } = customerEmail ? await supabase.from("leads").select("id")
+      .eq("mover_id", supabaseMoverId).ilike("customer_email", customerEmail).eq("move_date", moveDate).gte("created_at", since)
+      .order("created_at", { ascending: false }).limit(1).maybeSingle() : { data: null }
+    if (dupe?.id) return res.json({ ok: true, leadId: dupe.id, duplicate: true })
+
+    const { data: leadRow, error: leadErr } = await supabase
+      .from("leads")
+      .insert([{
+        mover_id: supabaseMoverId,
+        customer_name: customerName,
+        customer_phone: customerPhone,
+        customer_email: customerEmail || null,
+        move_date: moveDate,
+        pickup_address: pickupAddress || null,
+        dropoff_address: dropoffAddress || null,
+        home_size: homeSize || null,
+        notes: notes || null,
+        photo_urls: JSON.stringify(Array.isArray(photoUrls) ? photoUrls.filter(Boolean) : []),
+        preferred_time: preferredTime || null,
+        sent_status: "pending",
+        // The app's item list, e.g. { "sofa": 1, "box": 20 }. Only whole numbers 0-500 are kept.
+        items: items && typeof items === "object" && !Array.isArray(items)
+          ? Object.fromEntries(Object.entries(items).filter(([k, v]) => /^[a-z_]{1,30}$/.test(k) && Number.isInteger(v) && v >= 0 && v <= 500).slice(0, 60))
+          : null,
+      }])
+      .select("id")
+      .single()
+    if (leadErr || !leadRow?.id) {
+      console.error("Lead insert error:", leadErr?.message)
+      return res.status(500).json({ ok: false, code: "REQUEST_NOT_SAVED", error: "Your request didn't go through. Please try again." })
+    }
+    const leadId = leadRow.id
+
+    // The customer's note starts the conversation thread.
+    if (notes) {
+      try { await supabase.from("lead_messages").insert([{ lead_id: leadId, sender_type: "customer", body: notes }]) }
+      catch (threadErr) { console.error("Thread seed error (non-fatal):", threadErr?.message) }
     }
 
-    const subject = `New PackRocket Move Request — ${customerName} (${moveDate})`
-    const cleanPhotoUrls = Array.isArray(photoUrls)
-      ? photoUrls.filter(Boolean).slice(0, 8)
-      : []
-    const baseUrl = process.env.PUBLIC_URL || "https://packrocket.co"
-    const dashboardUrl = `${baseUrl}/dashboard?email=${encodeURIComponent(moverEmail)}`
-    // Phone/email are intentionally left out of this email — a mover
-    // has to open PackRocket and confirm or decline the request before
-    // contact info is revealed, which is also what unlocks the Call/
-    // Message buttons in the dashboard itself.
-    const text =
-      `New PackRocket Move Request\n\n` +
-      `Mover: ${moverDisplayName}\n` +
-      `Customer: ${customerName}\n` +
-      `Move Date: ${moveDate}\n` +
-      (preferredTime ? `Preferred Time: ${preferredTime}\n` : "") +
-      (pickupAddress ? `Pickup: ${pickupAddress}\n` : "") +
-      (dropoffAddress ? `Dropoff: ${dropoffAddress}\n` : "") +
-      (homeSize ? `Home Size: ${homeSize}\n` : "") +
-      (notes ? `Notes: ${notes}\n` : "") +
-      (cleanPhotoUrls.length
-        ? `Photos (${cleanPhotoUrls.length}): ${cleanPhotoUrls.join(", ")}\n`
-        : "") +
-      (leadId ? `\nLead ID: ${leadId}\n` : "") +
-      `\nGo to PackRocket to confirm or decline this request: ${dashboardUrl}\n` +
-      `Once you confirm, you'll be able to call or message the customer directly.\n`
-
-    // HTML version so photo thumbnails actually render inline for movers
-    // reading the email, instead of just a list of raw URLs.
-    const photoThumbsHtml = cleanPhotoUrls.length
-      ? `<tr><td style="padding:16px 32px 0;">
-           <div style="font-size:13px;font-weight:600;color:#111827;margin-bottom:8px;">
-             Photos (${cleanPhotoUrls.length})
-           </div>
-           <table role="presentation" cellpadding="0" cellspacing="0"><tr>
-             ${cleanPhotoUrls
-               .map(
-                 (url) =>
-                   `<td style="padding-right:8px;"><img src="${url}" width="80" height="80" style="width:80px;height:80px;object-fit:cover;border-radius:10px;border:1px solid #E5E7EB;" /></td>`
-               )
-               .join("")}
-           </tr></table>
-         </td></tr>`
-      : ""
-
-    const html = `
-<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8" /></head>
-<body style="margin:0;padding:0;background:#F7F8FA;font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F7F8FA;padding:32px 0;">
-    <tr>
-      <td align="center">
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border-radius:20px;overflow:hidden;border:1px solid #E5E7EB;">
-          <tr>
-            <td style="padding:28px 32px 0;">
-              <div style="font-size:19px;font-weight:600;color:#1F8052;">PackRocket</div>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:16px 32px 0;">
-              <h1 style="margin:0;font-size:20px;font-weight:600;color:#111827;">New Move Request</h1>
-              <p style="margin:8px 0 0;font-size:14px;color:#6B7280;">${customerName} • ${moveDate}${preferredTime ? ` • ${preferredTime}` : ""}</p>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:20px 32px 0;">
-              <div style="border:1px solid #E5E7EB;border-radius:14px;padding:16px 18px;font-size:13.5px;line-height:1.8;color:#374151;">
-                ${pickupAddress ? `<div><strong>Pickup:</strong> ${pickupAddress}</div>` : ""}
-                ${dropoffAddress ? `<div><strong>Dropoff:</strong> ${dropoffAddress}</div>` : ""}
-                ${homeSize ? `<div><strong>Home Size:</strong> ${homeSize}</div>` : ""}
-                ${notes ? `<div><strong>Notes:</strong> ${notes}</div>` : ""}
-              </div>
-            </td>
-          </tr>
-          ${photoThumbsHtml}
-          <tr>
-            <td style="padding:20px 32px 0;">
-              <div style="background:#F0F9F4;border:1px solid #CFE8DB;border-radius:14px;padding:16px 18px;">
-                <p style="margin:0 0 14px;font-size:13.5px;line-height:1.6;color:#1F8052;">
-                  Confirm or decline this request in PackRocket. Once you confirm, you'll be able to call or message ${customerName} directly — their contact info unlocks right there in the app.
-                </p>
-                <a href="${dashboardUrl}"
-                   style="display:inline-block;background:#1F8052;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:12px 24px;border-radius:10px;">
-                  Confirm or Decline →
-                </a>
-              </div>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:24px 32px 32px;">
-              <p style="margin:0;font-size:12.5px;color:#9CA3AF;line-height:1.6;">
-                – The PackRocket Team
-              </p>
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`
-
-    const emailResult = await resend.emails.send({
-      from: "PackRocket Leads <leads@packrocket.co>",
-      to: [moverEmail],
-      bcc: process.env.LEADS_BCC_EMAIL ? [process.env.LEADS_BCC_EMAIL] : undefined,
-      subject,
-      text,
-      html,
-    })
-
-    if (leadId) {
-      await supabase.from("leads").update({
-        sent_status: "sent",
-        sent_at: new Date().toISOString(),
-        email_provider_id: emailResult?.data?.id || null,
-      }).eq("id", leadId)
-    }
+    // Tell the mover: a message in the app and an email. Neither can undo the saved request.
+    await notifyInApp(moverEmail, "new_request", "New moving request!", "A customer is interested in your services. Tap to review their request.")
+    let providerId = null
+    try {
+      const open = `${process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"}/open/job/${leadId}`
+      const r = await resend.emails.send({
+        from: "PackRocket <leads@packrocket.co>",
+        to: [moverEmail],
+        bcc: process.env.LEADS_BCC_EMAIL ? [process.env.LEADS_BCC_EMAIL] : undefined,
+        subject: "You have a new moving request!",
+        // Customer details stay in the app: the email only says there's a request and how to open it.
+        text: `You've received a new moving request through PackRocket.\n\nOpen PackRocket to review the customer's moving details, requested date, and inventory, and respond to the request.\n\nView request: ${open}\n\n– PackRocket`,
+        html: `<!doctype html><html><body style="margin:0;padding:0;background:#F4F7F5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="padding:28px 12px"><tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#fff;border-radius:18px;overflow:hidden">
+<tr><td style="background:#00853E;padding:20px 28px"><img src="https://packrocket-api.onrender.com/brand/logo-white.png" alt="PackRocket" height="30" style="display:block;height:30px;border:0"></td></tr>
+<tr><td style="padding:28px 28px 8px"><h1 style="margin:0;font-size:22px;line-height:1.3;color:#10261A">You have a new moving request!</h1>
+<p style="margin:12px 0 0;font-size:16px;line-height:1.55;color:#3B4A41">You've received a new moving request through PackRocket.</p>
+<p style="margin:12px 0 0;font-size:16px;line-height:1.55;color:#3B4A41">Open PackRocket to review the customer's moving details, requested date, and inventory, and respond to the request.</p></td></tr>
+<tr><td style="padding:20px 28px 30px"><a href="${open}" style="display:inline-block;background:#00853E;color:#fff;text-decoration:none;font-size:17px;font-weight:700;padding:14px 28px;border-radius:12px">View request</a></td></tr>
+</table><p style="font-size:12px;color:#7A8A80;margin:14px 0 0">PackRocket · You get this because you're a mover on PackRocket.</p></td></tr></table></body></html>`,
+      })
+      providerId = r?.data?.id || null
+    } catch (mailErr) { console.error("New request email failed (request is saved):", mailErr?.message) }
+    await supabase.from("leads").update({ sent_status: providerId ? "sent" : "saved", sent_at: new Date().toISOString(), email_provider_id: providerId }).eq("id", leadId)
 
     return res.json({ ok: true, leadId })
   } catch (err) {
     console.error("/api/leads error:", err)
-    return res.status(500).json({ ok: false, error: "Server error" })
+    return res.status(500).json({ ok: false, error: "Your request didn't go through. Please try again." })
   }
+})
+
+// PackRocket's logo for emails.
+app.use("/brand", express.static(require("path").join(__dirname, "public/brand"), { maxAge: "30d" }))
+
+// "View request" in the mover's email. Opens the request in the PackRocket app. If the mover is
+// signed out, the app asks them to sign in first, then opens it.
+app.get("/open/job/:id", (req, res) => {
+  const id = String(req.params.id || "")
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(404).send("Not found")
+  const app = `packrocket://job/${id}`
+  res.set("content-type", "text/html").send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open in PackRocket</title>
+<body style="font-family:-apple-system,system-ui,sans-serif;max-width:420px;margin:0 auto;padding:40px 24px;text-align:center;color:#10261A">
+<h2>Opening PackRocket…</h2><p style="color:#3B4A41">If nothing happens, tap the button.</p>
+<a href="${app}" style="display:inline-block;margin-top:12px;background:#00853E;color:#fff;text-decoration:none;font-weight:700;padding:14px 28px;border-radius:12px">Open the request</a>
+<p style="color:#7A8A80;font-size:14px;margin-top:24px">Don't have the app on this phone? Install PackRocket, sign in as a mover, and the request is in your Requests tab.</p>
+<script>location.href=${JSON.stringify(app)}</script></body>`)
+})
+
+// The mover opened a request: it's no longer new. Only the mover it was sent to can mark it.
+app.post("/api/leads/:id/seen", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data: prof } = await supabase.from("profiles").select("id").ilike("email", user.email).maybeSingle()
+    if (!prof?.id) return res.status(403).json({ ok: false, error: "That request belongs to another mover." })
+    await supabase.from("leads").update({ mover_seen_at: new Date().toISOString() }).eq("id", req.params.id).eq("mover_id", prof.id).is("mover_seen_at", null)
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/leads/:id/seen error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// How many requests the signed-in mover hasn't opened yet (the Requests tab badge).
+app.get("/api/mover/unread", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data: prof } = await supabase.from("profiles").select("id").ilike("email", user.email).maybeSingle()
+    if (!prof?.id) return res.json({ ok: true, requests: 0 })
+    const { count } = await supabase.from("leads").select("id", { count: "exact", head: true }).eq("mover_id", prof.id).is("mover_seen_at", null).eq("status", "sent")
+    return res.json({ ok: true, requests: count || 0 })
+  } catch (err) { console.error("/api/mover/unread error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
 
 /* ------------------ Booking confirmation email (customer-facing) ------------------
@@ -1292,7 +1241,7 @@ app.get("/api/messages", async (req, res) => {
 
     let { data: leads, error } = await supabase
       .from("leads")
-      .select("id, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at")
+      .select("id, mover_seen_at, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at")
       .eq("mover_id", profile.id)
       .order("created_at", { ascending: false })
       .limit(50)
@@ -4225,7 +4174,7 @@ async function notifyMoverReview({ email, businessName, phoneE164, zipCode }) {
 }
 
 // A message inside the app (and, once push is set up, on the phone's lock screen).
-async function notify(email, kind, title, body) {
+async function notifyInApp(email, kind, title, body) {
   try { await supabase.from("notifications").insert([{ user_email: normalizeEmail(email), kind, title, body }]) }
   catch (e) { console.error("Notification save failed:", e?.message) }
 }
@@ -4375,7 +4324,7 @@ app.post("/api/admin/mover-review", express.urlencoded({ extended: false }), asy
     await supabase.from("profiles").update({ approval_status: approve ? "approved" : "rejected" }).ilike("email", m.email)
     if (approve && !m.listed) {
       const title = "You're approved!", body = "Your business is now listed on PackRocket. Customers can discover your services and send you moving requests."
-      await notify(m.email, "mover_approved", title, body)
+      await notifyInApp(m.email, "mover_approved", title, body)
       resend.emails.send({
         from: "PackRocket <noreply@packrocket.co>",
         to: [normalizeEmail(m.email)],
