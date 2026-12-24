@@ -76,6 +76,13 @@ const LOGO_BUCKET = process.env.SUPABASE_LOGO_BUCKET || "logos"
 
 /* ------------------------- helpers ------------------------- */
 
+// Photo and logo files are public by address, so their folder must not be the owner's email.
+// A keyed hash gives each account a stable folder that can't be turned back into an email.
+function fileFolder(email) {
+  const key = process.env.FILE_NAME_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "packrocket"
+  return "a-" + require("crypto").createHmac("sha256", key).update(normalizeEmail(email)).digest("hex").slice(0, 24)
+}
+
 function normalizeEmail(email) {
   if (!email) return ""
   return String(email).trim().toLowerCase()
@@ -2289,7 +2296,7 @@ app.post("/api/upload-logo", upload.single("file"), realImage, matchSignedInEmai
 
     const originalName = file.originalname || "logo.png"
     const ext = originalName.includes(".") ? originalName.split(".").pop() : "png"
-    const safeEmail = email.replace(/[^a-zA-Z0-9@._-]/g, "_")
+    const safeEmail = fileFolder(email)
     const filePath = `${safeEmail}/${Date.now()}-logo.${ext}`
 
     const { error: uploadError } = await supabase.storage
@@ -2329,7 +2336,7 @@ app.post("/api/upload-hero", upload.single("file"), realImage, matchSignedInEmai
     if (!file) return res.status(400).json({ ok: false, error: "Missing file" })
 
     const ext = (file.originalname || "hero.jpg").split(".").pop()
-    const safeEmail = email.replace(/[^a-zA-Z0-9@._-]/g, "_")
+    const safeEmail = fileFolder(email)
     const filePath = `${safeEmail}/${Date.now()}-hero.${ext}`
 
     const { error: uploadError } = await supabase.storage
@@ -2448,7 +2455,7 @@ app.post("/api/upload-gallery-photo", upload.single("file"), realImage, matchSig
     }
 
     const ext = (file.originalname || "gallery.jpg").split(".").pop()
-    const safeEmail = email.replace(/[^a-zA-Z0-9@._-]/g, "_")
+    const safeEmail = fileFolder(email)
     const filePath = `${safeEmail}/${Date.now()}-gallery.${ext}`
 
     const { error: uploadError } = await supabase.storage
@@ -3694,7 +3701,7 @@ app.post("/api/customer/avatar", upload.single("file"), realImage, matchSignedIn
     if (!file) return res.status(400).json({ ok: false, error: "Missing file" })
 
     const ext = (file.originalname || "avatar.jpg").split(".").pop()
-    const safeEmail = email.replace(/[^a-zA-Z0-9@._-]/g, "_")
+    const safeEmail = fileFolder(email)
     const filePath = `customers/${safeEmail}/${Date.now()}-avatar.${ext}`
 
     const { error: uploadError } = await supabase.storage
