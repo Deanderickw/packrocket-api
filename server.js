@@ -309,7 +309,7 @@ async function upsertSupabaseMoverFromProfile(profileRow) {
 
 /* ------------------------- Airtable shape mapper ------------------------- */
 
-function mapMoverToAirtableShape(mover) {
+function mapMoverToAirtableShape(mover, own = false) {
   const crewLabels = getCrewLabels(mover.crew_type)
 
   return {
@@ -317,8 +317,9 @@ function mapMoverToAirtableShape(mover) {
     createdTime: mover.created_at || null,
     fields: {
       Name: mover.name,
-      Email: mover.email,
-      Phone: mover.phone,
+      // Contact details stay private: only the mover's own record carries them. Customers get the
+      // mover's phone after booking, from their move.
+      ...(own ? { Email: mover.email, Phone: mover.phone } : {}),
       City: mover.city,
       State: mover.state,
       ZIP: mover.zip,
@@ -551,7 +552,8 @@ app.use(express.json())
      "true"       reject requests without a valid token (401) or whose
                   email belongs to someone else (403)
    ------------------------------------------------------- */
-const REQUIRE_AUTH = process.env.REQUIRE_AUTH === "true"
+const REQUIRE_AUTH = process.env.REQUIRE_AUTH !== "false"
+console.log(`[auth] ${REQUIRE_AUTH ? "Sign-in required for account routes" : "WARNING: REQUIRE_AUTH=false, account routes accept requests without sign-in"}`)
 const PROTECTED_ROUTES = [
   /^\/api\/update-(password|email|listing|profile)$/,
   /^\/api\/mover-dashboard$/,
@@ -563,6 +565,16 @@ const PROTECTED_ROUTES = [
   /^\/api\/reviews\/[^/]+\/(update|reply)$/,
   /^\/api\/leads\/[^/]+\/(offer|decline|book|cancel|review)$/,
   /^\/api\/mover\/delete-account$/,
+  // A customer's requests and the conversation about them.
+  /^\/api\/leads$/,
+  /^\/api\/leads\/[^/]+\/messages$/,
+  /^\/api\/leads\/confirm-email$/,
+  /^\/api\/message$/,
+  /^\/api\/upload-request-photo$/,
+  // A mover's full listing record, including their email and phone.
+  /^\/api\/movers\/by-email$/,
+  // Writing a review (reading reviews stays public).
+  /^\/api\/reviews$/,
 ]
 
 async function signedInEmail(req) {
@@ -711,7 +723,6 @@ app.post("/api/leads", async (req, res) => {
       moverId,
       customerName,
       customerPhone,
-      customerEmail,
       moveDate,
       pickupAddress,
       dropoffAddress,
@@ -722,6 +733,8 @@ app.post("/api/leads", async (req, res) => {
       items,
     } = req.body || {}
 
+    if (req.authEmail) req.body.customerEmail = req.authEmail
+    const customerEmail = req.body?.customerEmail
     if (!moverId || !customerName || !customerPhone || !moveDate) {
       return res.status(400).json({
         ok: false,
@@ -1378,7 +1391,7 @@ async function loadLeadWithContacts(leadId) {
 app.get("/api/leads/:id/messages", async (req, res) => {
   try {
     const { id } = req.params
-    const email = normalizeEmail(req.query.email)
+    const email = normalizeEmail(req.authEmail || req.query.email)
     if (!id || !email) return res.status(400).json({ ok: false, error: "Missing id or email" })
 
     const ctx = await loadLeadWithContacts(id)
@@ -1433,7 +1446,8 @@ app.get("/api/leads/:id/messages", async (req, res) => {
 app.post("/api/leads/:id/messages", async (req, res) => {
   try {
     const { id } = req.params
-    const { email, body } = req.body || {}
+    const { body } = req.body || {}
+    const email = req.authEmail || (req.body || {}).email
     const trimmedBody = String(body || "").trim()
     if (!id || !email || !trimmedBody) {
       return res.status(400).json({ ok: false, error: "Missing id, email, or message body" })
@@ -1516,8 +1530,8 @@ app.post("/api/leads/:id/messages", async (req, res) => {
    ========================================================================== */
 
 async function leadForActor(req, res, role) {
-  const email = normalizeEmail(req.authEmail || (req.body && req.body.email) || "")
-  if (!email) { res.status(400).json({ ok: false, error: "Missing email" }); return null }
+  const email = normalizeEmail(req.authEmail || (REQUIRE_AUTH ? "" : (req.body && req.body.email)) || "")
+  if (!email) { res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." }); return null }
   const ctx = await loadLeadWithContacts(req.params.id)
   if (!ctx) { res.status(404).json({ ok: false, error: "Request not found" }); return null }
   const isMover = !!ctx.moverEmail && normalizeEmail(ctx.moverEmail) === email
@@ -2451,7 +2465,7 @@ app.get("/api/movers/by-email", async (req, res) => {
 
     if (error || !mover) return res.status(404).json({ ok: false, error: "Not found" })
 
-    return res.json({ ok: true, record: mapMoverToAirtableShape(mover) })
+    return res.json({ ok: true, record: mapMoverToAirtableShape(mover, true) })
   } catch (err) {
     console.error("/api/movers/by-email error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
