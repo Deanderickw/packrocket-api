@@ -842,6 +842,14 @@ app.post("/api/leads", async (req, res) => {
       return res.status(409).json({ ok: false, code: "MOVER_CANNOT_RECEIVE", error: "This mover can't take requests in the app yet. Please pick another mover." })
     }
 
+    // The mover marked this day unavailable, or their crews are already booked that day.
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(moveDate))) {
+      const c = await closedDays(supabaseMoverId, moveDate, moveDate)
+      if (c.off.includes(moveDate) || c.full.includes(moveDate)) {
+        return res.status(409).json({ ok: false, code: "DATE_UNAVAILABLE", error: `${moverDisplayName} isn't available that day. Please pick another date.` })
+      }
+    }
+
     // The same request sent twice in a row (a double tap, a retry after a slow network) is one request.
     const since = new Date(Date.now() - 10 * 60 * 1000).toISOString()
     const { data: dupe } = customerEmail ? await supabase.from("leads").select("id")
@@ -884,9 +892,11 @@ app.post("/api/leads", async (req, res) => {
     }
 
     // Tell the mover: a message in the app and an email. Neither can undo the saved request.
-    await notifyInApp(moverEmail, "new_request", "New moving request!", "A customer is interested in your services. Tap to review their request.", `/job/${leadId}`)
+    await notifyInApp(moverEmail, "new_request", "New moving request!", "A customer is interested in your services. Tap to review their request.", `/job/${leadId}`, "mover")
     let providerId = null
     try {
+      // A mover who turned off request emails still gets the in-app notice above (and push, if on).
+      if (!(await getPrefs(moverEmail, "mover")).email.requests) throw Object.assign(new Error("Request emails are off"), { skip: true })
       const open = `${process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"}/open/job/${leadId}`
       const r = await resend.emails.send({
         from: "PackRocket <leads@packrocket.co>",
@@ -906,7 +916,7 @@ app.post("/api/leads", async (req, res) => {
 </table><p style="font-size:12px;color:#7A8A80;margin:14px 0 0">PackRocket · You get this because you're a mover on PackRocket.</p></td></tr></table></body></html>`,
       })
       providerId = r?.data?.id || null
-    } catch (mailErr) { console.error("New request email failed (request is saved):", mailErr?.message) }
+    } catch (mailErr) { if (!mailErr?.skip) console.error("New request email failed (request is saved):", mailErr?.message) }
     // Later bumps of sent_status by messages don't hide this: email_provider_id stays empty unless accepted.
     await supabase.from("leads").update({ sent_status: providerId ? "sent" : "saved", sent_at: new Date().toISOString(), email_provider_id: providerId }).eq("id", leadId)
 
@@ -964,7 +974,12 @@ async function unreadMessages(col, value, from) {
   const { data: leads } = await (col === "customer_email" ? q.ilike(col, value) : q.eq(col, value)).limit(500)
   const ids = (leads || []).map((l) => l.id)
   if (!ids.length) return 0
-  const { count } = await supabase.from("lead_messages").select("id", { count: "exact", head: true }).in("lead_id", ids).eq("sender_type", from).is("read_at", null)
+  await supabase.from("lead_messages").update({ delivered_at: new Date().toISOString() }).in("lead_id", ids).eq("sender_type", from).is("delivered_at", null)
+  // Removed conversations don't count toward the badge.
+  const { data: gone } = await supabase.from("thread_state").select("lead_id").in("lead_id", ids).not("hidden_at", "is", null)
+  const shown = ids.filter((x) => !(gone || []).some((g) => g.lead_id === x))
+  if (!shown.length) return 0
+  const { count } = await supabase.from("lead_messages").select("id", { count: "exact", head: true }).in("lead_id", shown).eq("sender_type", from).is("read_at", null)
   return count || 0
 }
 app.get("/api/customer/unread", async (req, res) => {
@@ -1321,7 +1336,7 @@ app.get("/api/messages", async (req, res) => {
       .select("id, mover_seen_at, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at")
       .eq("mover_id", profile.id)
       .order("created_at", { ascending: false })
-      .limit(50)
+      .limit(500)
 
     if (error) {
       // Most likely cause: the photo_urls / preferred_time columns
@@ -1470,7 +1485,7 @@ app.get("/api/leads/:id/messages", async (req, res) => {
 
     const { data: rows, error } = await supabase
       .from("lead_messages")
-      .select("id, sender_type, body, created_at, read_at")
+      .select("id, sender_type, body, created_at, read_at, delivered_at")
       .eq("lead_id", id)
       .order("created_at", { ascending: true })
 
@@ -1482,9 +1497,20 @@ app.get("/api/leads/:id/messages", async (req, res) => {
     const unreadIds = (rows || [])
       .filter((m) => m.sender_type === unreadSenderType && !m.read_at)
       .map((m) => m.id)
+    const now = new Date().toISOString()
     if (unreadIds.length) {
-      await supabase.from("lead_messages").update({ read_at: new Date().toISOString() }).in("id", unreadIds)
+      await supabase.from("lead_messages").update({ read_at: now }).in("id", unreadIds)
+      await supabase.from("lead_messages").update({ delivered_at: now }).in("id", unreadIds).is("delivered_at", null)
     }
+    // For the viewer's own messages: sent, delivered or read. "Read" only shows when the other
+    // person allows read receipts; otherwise a read message shows as delivered.
+    const otherRole = isMover ? "customer" : "mover", otherEmail = isMover ? lead.customer_email : moverEmail
+    const otherPrefs = otherEmail ? await getPrefs(otherEmail, otherRole) : prefsDefaults()
+    const viewerType = isMover ? "mover" : "customer"
+    const shaped = (rows || []).map((m) => ({
+      id: m.id, sender_type: m.sender_type, body: m.body, created_at: m.created_at,
+      ...(m.sender_type === viewerType ? { status: m.read_at && otherPrefs.readReceipts ? "read" : (m.delivered_at || m.read_at) ? "delivered" : "sent" } : {}),
+    }))
 
     // The mover's truck paint and lettering, so the chat looks like their truck.
     let listing = null, logo = ""
@@ -1510,7 +1536,8 @@ app.get("/api/leads/:id/messages", async (req, res) => {
         moverLogo: logo,
       },
       viewerRole: isMover ? "mover" : "customer",
-      messages: rows || [],
+      closed: ["cancelled", "declined"].includes(lead.status),
+      messages: shaped,
     })
   } catch (err) {
     console.error("/api/leads/:id/messages GET error:", err)
@@ -1543,6 +1570,10 @@ app.post("/api/leads/:id/messages", async (req, res) => {
     }
 
     const senderType = isMover ? "mover" : "customer"
+    // A cancelled or declined move's chat stays readable but takes no new messages.
+    if (["cancelled", "declined"].includes(lead.status)) {
+      return res.status(409).json({ ok: false, code: "THREAD_CLOSED", error: "This move was cancelled, so the conversation is closed." })
+    }
 
     const { data: inserted, error } = await supabase
       .from("lead_messages")
@@ -1555,14 +1586,15 @@ app.post("/api/leads/:id/messages", async (req, res) => {
     // Bump sent_status so mover-side lead lists reflect an active thread.
     await supabase.from("leads").update({ sent_status: "sent" }).eq("id", id)
     const preview = trimmedBody.length > 90 ? trimmedBody.slice(0, 87) + "…" : trimmedBody
-    if (senderType === "mover") sendPush(lead.customer_email, `${moverName} sent you a message.`, preview, `/thread?lead=${id}`)
-    else sendPush(moverEmail, `${String(lead.customer_name || "Your customer").split(" ")[0]} sent you a message.`, preview, `/thread?lead=${id}`)
+    if (senderType === "mover") sendPush(lead.customer_email, `${moverName} sent you a message.`, preview, `/thread?lead=${id}`, "messages", "customer")
+    else sendPush(moverEmail, `${String(lead.customer_name || "Your customer").split(" ")[0]} sent you a message.`, preview, `/thread?lead=${id}`, "messages", "mover")
 
     // Email the OTHER party so nobody has to keep the app open to
     // know they got a reply — mover replies email the customer,
     // customer replies (still) email the mover, same as before.
     try {
-      if (senderType === "mover" && lead.customer_email) {
+      const wantsEmail = async (to, role) => (await getPrefs(to, role)).email.messages
+      if (senderType === "mover" && lead.customer_email && (await wantsEmail(lead.customer_email, "customer"))) {
         await resend.emails.send({
           from: "PackRocket <leads@packrocket.co>",
           to: [lead.customer_email],
@@ -1573,7 +1605,7 @@ app.post("/api/leads/:id/messages", async (req, res) => {
             `Log in to PackRocket and open Messages to reply.\n\n` +
             `– The PackRocket Team\nhttps://packrocket.co`,
         })
-      } else if (senderType === "customer" && moverEmail) {
+      } else if (senderType === "customer" && moverEmail && (await wantsEmail(moverEmail, "mover"))) {
         await resend.emails.send({
           from: "PackRocket <leads@packrocket.co>",
           to: [moverEmail],
@@ -1666,8 +1698,8 @@ app.post("/api/leads/:id/offer", async (req, res) => {
     }
     const { error } = await supabase.from("leads").update(update).eq("id", lead.id)
     if (error) return res.status(500).json({ ok: false, error: "Couldn't save the offer" })
-    sendPush(lead.customer_email, `${moverName} accepted your moving request`, `They sent you a pricing offer${t ? ` of ${usd(t)}` : ""}. Tap to review and book.`, `/request/${lead.id}`)
-    await notify(lead.customer_email, `${moverName} can take your move`,
+    sendPush(lead.customer_email, `${moverName} accepted your moving request`, `They sent you a pricing offer${t ? ` of ${usd(t)}` : ""}. Tap to review and book.`, `/request/${lead.id}`, "offers", "customer")
+    await notifyPref(lead.customer_email, "customer", "offers", `${moverName} can take your move`,
       `${moverName} answered your PackRocket request for ${lead.move_date}.\n\n` +
       `Price: ${pricing === "hourly" ? `${usd(r)} an hour, about ${h} hours (about ${usd(t)})` : `${usd(t)} fixed`}\n` +
       (update.offer_window ? `Arrival: ${update.offer_window}\n` : "") +
@@ -1689,8 +1721,8 @@ app.post("/api/leads/:id/decline", async (req, res) => {
       return res.status(409).json({ ok: false, error: `This request is already ${lead.status}.` })
     }
     await supabase.from("leads").update({ status: "declined", decided_at: new Date().toISOString() }).eq("id", lead.id)
-    sendPush(lead.customer_email, `${moverName} can't take your move`, "Tap to find another mover.", `/request/${lead.id}`)
-    await notify(lead.customer_email, `${moverName} can't take your move`,
+    sendPush(lead.customer_email, `${moverName} can't take your move`, "Tap to find another mover.", `/request/${lead.id}`, "offers", "customer")
+    await notifyPref(lead.customer_email, "customer", "offers", `${moverName} can't take your move`,
       `${moverName} isn't available for your move on ${lead.move_date}. Open PackRocket to ask another mover.\n\n– The PackRocket Team`)
     return res.json({ ok: true, status: "declined" })
   } catch (err) {
@@ -1727,8 +1759,8 @@ async function finalizeBooking(leadId, session) {
   if (ctx) {
     const { lead, moverEmail, moverName } = ctx, first = String(lead.customer_name || "Your customer").split(" ")[0], when = prettyMoveDate(lead.move_date)
     try { await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I booked you for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }]) } catch {}
-    await notifyInApp(lead.customer_email, "booked", "Your move is officially booked!", `${moverName} is booked for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.`, `/request/${lead.id}`)
-    await notifyInApp(moverEmail, "booked", `${first} accepted your offer`, `Your move on ${when} is confirmed. The booking fee is paid.`, `/job/${lead.id}`)
+    await notifyInApp(lead.customer_email, "booked", "Your move is officially booked!", `${moverName} is booked for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.`, `/request/${lead.id}`, "customer")
+    await notifyInApp(moverEmail, "booked", `${first} accepted your offer`, `Your move on ${when} is confirmed. The booking fee is paid.`, `/job/${lead.id}`, "mover")
     await notify(lead.customer_email, "Your move is officially booked!", `${moverName} is booked for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}${lead.offer_total ? ` at ${usd(lead.offer_total)}` : ""}.\n\nMessage them in the PackRocket app.\n\n– PackRocket`)
     await notify(moverEmail, `Booked: ${first} on ${when}`, `${first} accepted your offer for ${when}${lead.offer_total ? ` at ${usd(lead.offer_total)}` : ""}. The booking fee is paid.\n\nTheir phone number is in the PackRocket app now.\n\n– PackRocket`)
   }
@@ -1743,6 +1775,11 @@ app.post("/api/leads/:id/checkout", async (req, res) => {
     const { lead, moverName } = ctx
     if (lead.status === "booked") return res.json({ ok: true, booked: true })
     if (lead.status !== "offered") return res.status(409).json({ ok: false, error: "There's no offer to book yet." })
+    // Don't take a fee for a day the mover's crews have filled since the offer.
+    if (lead.move_date) {
+      const c = await closedDays(lead.mover_id, lead.move_date, lead.move_date)
+      if (c.full.includes(lead.move_date)) return res.status(409).json({ ok: false, code: "DATE_FULL", error: `${moverName} is fully booked that day now. Message them or pick another date.` })
+    }
     if (!feeRequired()) { await finalizeBooking(lead.id, null); return res.json({ ok: true, booked: true }) }
     const { data: row } = await supabase.from("leads").select("booking_checkout_id").eq("id", lead.id).maybeSingle()
     if (row?.booking_checkout_id) {
@@ -1821,8 +1858,8 @@ app.post("/api/leads/:id/cancel", async (req, res) => {
       return res.status(409).json({ ok: false, error: `This request is already ${lead.status}.` })
     }
     await supabase.from("leads").update({ status: "cancelled", decided_at: new Date().toISOString() }).eq("id", lead.id)
-    sendPush(moverEmail, "A move was canceled", `${String(lead.customer_name || "A customer").split(" ")[0]} canceled the move on ${prettyMoveDate(lead.move_date)}.`, `/job/${lead.id}`)
-    await notify(moverEmail, `Canceled: ${lead.customer_name} on ${lead.move_date}`,
+    sendPush(moverEmail, "A move was canceled", `${String(lead.customer_name || "A customer").split(" ")[0]} canceled the move on ${prettyMoveDate(lead.move_date)}.`, `/job/${lead.id}`, "cancellations", "mover")
+    await notifyPref(moverEmail, "mover", "cancellations", `Canceled: ${lead.customer_name} on ${lead.move_date}`,
       `${lead.customer_name} canceled their ${lead.status === "booked" ? "booking" : "request"} for ${lead.move_date}. That day is open again.\n\n– The PackRocket Team`)
     return res.json({ ok: true, status: "cancelled" })
   } catch (err) {
@@ -1928,7 +1965,7 @@ async function sendReviewReminders() {
     if (reviewed[l.id] || !l.customer_email) continue
     const ctx = await loadLeadWithContacts(l.id)
     const name = ctx?.moverName || "your mover"
-    await notify(l.customer_email, `How did ${name} do?`, `Hi ${String(l.customer_name || "").split(" ")[0] || "there"},\n\nHope the move went well. How did ${name} do?\n\nOpen the PackRocket app, go to Moves, and tap your move to leave a star rating and a few words. It takes under a minute, and it helps other people pick a good crew.\n\n– The PackRocket Team`)
+    await notifyPref(l.customer_email, "customer", "reminders", `How did ${name} do?`, `Hi ${String(l.customer_name || "").split(" ")[0] || "there"},\n\nHope the move went well. How did ${name} do?\n\nOpen the PackRocket app, go to Moves, and tap your move to leave a star rating and a few words. It takes under a minute, and it helps other people pick a good crew.\n\n– The PackRocket Team`)
     sent++
   }
   return sent
@@ -1944,8 +1981,8 @@ async function sendMoveReminders() {
     const ctx = await loadLeadWithContacts(id)
     if (!ctx) continue
     const { lead, moverEmail, moverName } = ctx, at = lead.offer_window ? `, ${lead.offer_window}` : ""
-    await notifyInApp(lead.customer_email, "move_reminder", "Your move is tomorrow", `${moverName} is coming tomorrow${at}.`, `/request/${id}`)
-    await notifyInApp(moverEmail, "move_reminder", "You have a move tomorrow", `${String(lead.customer_name || "Your customer").split(" ")[0]}'s move is tomorrow${at}.`, `/job/${id}`)
+    await notifyInApp(lead.customer_email, "move_reminder", "Your move is tomorrow", `${moverName} is coming tomorrow${at}.`, `/request/${id}`, "customer")
+    await notifyInApp(moverEmail, "move_reminder", "You have a move tomorrow", `${String(lead.customer_name || "Your customer").split(" ")[0]}'s move is tomorrow${at}.`, `/job/${id}`, "mover")
     n++
   }
   return n
@@ -4380,9 +4417,48 @@ async function notifyMoverReview({ email, businessName, phoneE164, zipCode }) {
    Phones register an Expo push token after the person allows notifications. Sending goes
    through Expo's push service, which hands it to Apple. Tokens Apple says are dead are removed.
    ------------------------------------------------------- */
-async function sendPush(email, title, body, url) {
+/* ---------- Notification and messaging settings ----------
+   Kept per account and per side (customer or mover), in user_prefs. Push for every kind can be
+   turned off. Email can too, except booking confirmations and mover approval, which are the
+   records people rely on. Password and payment emails aren't covered here and always go. */
+const PREF_KINDS = ["messages", "requests", "offers", "bookings", "cancellations", "reminders", "approval", "promos"]
+const REQUIRED_EMAIL = ["bookings", "approval"]
+function prefsDefaults() {
+  const on = Object.fromEntries(PREF_KINDS.map((k) => [k, k !== "promos"]))
+  return { push: { ...on }, email: { ...on }, previews: true, readReceipts: true }
+}
+function cleanPrefs(raw) {
+  const d = prefsDefaults(), r = raw && typeof raw === "object" ? raw : {}
+  for (const ch of ["push", "email"]) for (const k of PREF_KINDS) if (typeof r?.[ch]?.[k] === "boolean") d[ch][k] = r[ch][k]
+  for (const k of REQUIRED_EMAIL) d.email[k] = true
+  if (typeof r.previews === "boolean") d.previews = r.previews
+  if (typeof r.readReceipts === "boolean") d.readReceipts = r.readReceipts
+  return d
+}
+const prefsCache = new Map()
+async function getPrefs(email, role) {
+  const key = `${normalizeEmail(email)}|${role}`, hit = prefsCache.get(key)
+  if (hit && hit.at > Date.now() - 30_000) return hit.prefs
+  const { data } = await supabase.from("user_prefs").select("prefs").eq("user_email", normalizeEmail(email)).eq("role", role).maybeSingle()
+  const prefs = cleanPrefs(data?.prefs)
+  prefsCache.set(key, { at: Date.now(), prefs })
+  return prefs
+}
+// An email that respects the person's settings. `kind` is one of PREF_KINDS.
+async function notifyPref(to, role, kind, subject, text) {
+  if (!to) return
+  try { if (!(await getPrefs(to, role)).email[kind]) return } catch {}
+  return notify(to, subject, text)
+}
+
+async function sendPush(email, title, body, url, kind, role) {
   try {
     if (!email) return
+    if (kind && role) {
+      const prefs = await getPrefs(email, role)
+      if (!prefs.push[kind]) return
+      if (kind === "messages" && !prefs.previews) body = "Open PackRocket to read it."
+    }
     const { data: rows } = await supabase.from("push_tokens").select("token").ilike("user_email", normalizeEmail(email))
     const tokens = (rows || []).map((r) => r.token).filter((t) => /^ExponentPushToken\[.+\]$|^ExpoPushToken\[.+\]$/.test(t))
     if (!tokens.length) return
@@ -4417,8 +4493,9 @@ app.post("/api/push/unregister", async (req, res) => {
   } catch (err) { console.error("/api/push/unregister error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
 
-async function notifyInApp(email, kind, title, body, url) {
-  sendPush(email, title, body, url)
+const KIND_PREF = { new_request: "requests", booked: "bookings", move_reminder: "reminders", mover_approved: "approval", mover_verified: "approval", cancelled: "cancellations", offer: "offers" }
+async function notifyInApp(email, kind, title, body, url, role) {
+  sendPush(email, title, body, url, KIND_PREF[kind], role)
   try { await supabase.from("notifications").insert([{ user_email: normalizeEmail(email), kind, title, body }]) }
   catch (e) { console.error("Notification save failed:", e?.message) }
 }
@@ -4520,6 +4597,13 @@ app.post("/api/account/delete", async (req, res) => {
       await supabase.from("saved_movers").delete().eq("customer_id", customer.id)
       await supabase.from("customers").delete().eq("id", customer.id)
     }
+    // Settings, saved addresses, list choices and phones go with the account. Booking records stay.
+    await supabase.from("user_prefs").delete().eq("user_email", user.email)
+    await supabase.from("customer_addresses").delete().ilike("user_email", user.email)
+    await supabase.from("thread_state").delete().eq("user_email", user.email)
+    await supabase.from("push_tokens").delete().ilike("user_email", user.email)
+    const { data: prof } = await supabase.from("profiles").select("id").eq("email", user.email).maybeSingle()
+    if (prof?.id) await supabase.from("mover_unavailable").delete().eq("mover_profile_id", prof.id)
     await supabase.from("movers").delete().ilike("email", user.email)
     await supabase.from("profiles").delete().eq("email", user.email)
     const { error } = await supabase.auth.admin.deleteUser(user.id)
@@ -4561,7 +4645,7 @@ app.post("/api/admin/mover-review", express.urlencoded({ extended: false }), asy
     if (!m) return res.status(404).send("Not found")
     if (act === "verify") {
       await supabase.from("movers").update({ verified: true }).eq("id", id)
-      await notifyInApp(m.email, "mover_verified", "You're PackRocket verified", "Your profile now shows the PackRocket verified badge.", "/pro")
+      await notifyInApp(m.email, "mover_verified", "You're PackRocket verified", "Your profile now shows the PackRocket verified badge.", "/pro", "mover")
       return res.set("content-type", "text/html").send(reviewPage("Marked as verified", `<p>${esc(m.name)} now shows the PackRocket verified badge.</p>`))
     }
     const approve = act === "approve"
@@ -4569,7 +4653,7 @@ app.post("/api/admin/mover-review", express.urlencoded({ extended: false }), asy
     await supabase.from("profiles").update({ approval_status: approve ? "approved" : "rejected" }).ilike("email", m.email)
     if (approve && !m.listed) {
       const title = "You're approved!", body = "Your business is now listed on PackRocket. Customers can discover your services and send you moving requests."
-      await notifyInApp(m.email, "mover_approved", title, body, "/pro")
+      await notifyInApp(m.email, "mover_approved", title, body, "/pro", "mover")
       resend.emails.send({
         from: "PackRocket <noreply@packrocket.co>",
         to: [normalizeEmail(m.email)],
@@ -4623,6 +4707,289 @@ app.post("/api/reports", async (req, res) => {
     console.error("/api/reports error:", err)
     return res.status(500).json({ ok: false, error: "Something went wrong. Please try again." })
   }
+})
+
+/* ==========================================================================
+   Conversations list, archive/remove, settings, saved addresses, mover calendar and
+   performance. Every route works only on the signed-in account's own records.
+   ========================================================================== */
+const ctToday = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(new Date())
+async function signedRole(req, res) {
+  const user = await signedInUser(req)
+  if (!user) { res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." }); return null }
+  const role = String(req.query.role || req.body?.role || "customer") === "mover" ? "mover" : "customer"
+  let profileId = null
+  if (role === "mover") {
+    const { data: prof } = await supabase.from("profiles").select("id").eq("email", user.email).maybeSingle()
+    if (!prof?.id) { res.status(403).json({ ok: false, error: "This account isn't a mover account." }); return null }
+    profileId = prof.id
+  }
+  return { user, role, profileId }
+}
+
+// The signed-in account's conversations, newest first, with what this account archived or removed.
+app.get("/api/threads", async (req, res) => {
+  try {
+    const me = await signedRole(req, res)
+    if (!me) return
+    const q = supabase.from("leads").select("id, mover_id, status, customer_name, move_date, created_at")
+    const { data: leads } = await (me.role === "mover" ? q.eq("mover_id", me.profileId) : q.ilike("customer_email", me.user.email)).limit(500)
+    const ids = (leads || []).map((l) => l.id)
+    if (!ids.length) return res.json({ ok: true, threads: [] })
+    const [{ data: msgs }, { data: states }] = await Promise.all([
+      supabase.from("lead_messages").select("lead_id, sender_type, body, created_at, read_at").in("lead_id", ids).order("created_at", { ascending: true }),
+      supabase.from("thread_state").select("lead_id, archived_at, hidden_at").in("lead_id", ids).eq("user_email", me.user.email),
+    ])
+    const other = me.role === "mover" ? "customer" : "mover"
+    const byLead = {}
+    for (const m of msgs || []) {
+      const t = (byLead[m.lead_id] ||= { last: null, unread: 0 })
+      t.last = m
+      if (m.sender_type === other && !m.read_at) t.unread++
+    }
+    // Mover names and trucks, for the customer's list.
+    const moverIds = [...new Set((leads || []).map((l) => l.mover_id).filter(Boolean))]
+    const names = {}
+    if (me.role === "customer" && moverIds.length) {
+      const { data: profs } = await supabase.from("profiles").select("id, email, business_name, full_name, logo_url").in("id", moverIds)
+      const emails = (profs || []).map((p) => p.email).filter(Boolean)
+      const { data: ms } = emails.length ? await supabase.from("movers").select("id, email, name, truck_color, truck_font, truck_line1, truck_line2").in("email", emails) : { data: [] }
+      for (const p of profs || []) {
+        const m = (ms || []).find((x) => normalizeEmail(x.email) === normalizeEmail(p.email))
+        names[p.id] = { name: p.business_name || m?.name || p.full_name || "Your mover", listingId: m?.id || null, truckColor: m?.truck_color || "", truckFont: m?.truck_font || "", truckLine1: m?.truck_line1 || "", truckLine2: m?.truck_line2 || "", moverLogo: p.logo_url || "" }
+      }
+    }
+    const threads = (leads || [])
+      // A chat exists once a move is booked, and stays (read-only) after it's cancelled or done.
+      .filter((l) => l.status === "booked" || l.status === "completed" || (["cancelled", "declined"].includes(l.status) && byLead[l.id]?.last))
+      .map((l) => {
+        const st = (states || []).find((x) => x.lead_id === l.id), last = byLead[l.id]?.last
+        // Removed stays removed unless a newer message comes in.
+        const hidden = !!st?.hidden_at && !(last && last.created_at > st.hidden_at)
+        const n = names[l.mover_id] || {}
+        return {
+          id: l.id, status: l.status, moveDate: l.move_date, closed: ["cancelled", "declined"].includes(l.status),
+          name: me.role === "mover" ? l.customer_name : n.name || "Your mover",
+          listingId: n.listingId || null, truckColor: n.truckColor || "", truckFont: n.truckFont || "", truckLine1: n.truckLine1 || "", truckLine2: n.truckLine2 || "", moverLogo: n.moverLogo || "",
+          lastMessage: last ? { body: last.body, senderType: last.sender_type, createdAt: last.created_at } : null,
+          unreadCount: byLead[l.id]?.unread || 0, archived: !!st?.archived_at, hidden,
+          sortAt: last?.created_at || l.created_at,
+        }
+      })
+      .filter((t) => !t.hidden)
+      .sort((a, b) => String(b.sortAt).localeCompare(String(a.sortAt)))
+    return res.json({ ok: true, threads })
+  } catch (err) { console.error("/api/threads error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// Archive, unarchive or remove a conversation from your own list. Nobody's messages are deleted.
+app.post("/api/threads/:id/state", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const ctx = await loadLeadWithContacts(req.params.id)
+    if (!ctx) return res.status(404).json({ ok: false, error: "Conversation not found" })
+    const isMover = ctx.moverEmail && normalizeEmail(ctx.moverEmail) === user.email
+    const isCustomer = ctx.lead.customer_email && normalizeEmail(ctx.lead.customer_email) === user.email
+    if (!isMover && !isCustomer) return res.status(403).json({ ok: false, error: "This conversation belongs to a different account." })
+    const action = String(req.body?.action || ""), now = new Date().toISOString()
+    const patch = action === "archive" ? { archived_at: now } : action === "unarchive" ? { archived_at: null, hidden_at: null } : action === "remove" ? { hidden_at: now } : null
+    if (!patch) return res.status(400).json({ ok: false, error: "Unknown action" })
+    await supabase.from("thread_state").upsert({ lead_id: ctx.lead.id, user_email: user.email, ...patch, updated_at: now }, { onConflict: "lead_id,user_email" })
+    // Archiving or removing counts as having seen it, so the badge clears.
+    if (action !== "unarchive") await supabase.from("lead_messages").update({ read_at: now }).eq("lead_id", ctx.lead.id).eq("sender_type", isMover ? "customer" : "mover").is("read_at", null)
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/threads/:id/state error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// Your name and phone. A customer's go on their customer record; a mover's on their account and listing.
+app.get("/api/account/profile", async (req, res) => {
+  try {
+    const me = await signedRole(req, res)
+    if (!me) return
+    if (me.role === "mover") {
+      const { data: p } = await supabase.from("profiles").select("full_name, phone_e164, business_name, approval_status").eq("id", me.profileId).maybeSingle()
+      const { data: m } = await supabase.from("movers").select("id, listed, verified").ilike("email", me.user.email).maybeSingle()
+      return res.json({ ok: true, email: me.user.email, name: p?.full_name || "", phone: p?.phone_e164 || "", business: p?.business_name || "", status: m?.listed ? "live" : p?.approval_status === "rejected" ? "not_approved" : "in_review", verified: !!m?.verified })
+    }
+    const { data: c } = await supabase.from("customers").select("full_name, phone").eq("email", me.user.email).maybeSingle()
+    return res.json({ ok: true, email: me.user.email, name: c?.full_name || "", phone: c?.phone || "" })
+  } catch (err) { console.error("/api/account/profile error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.put("/api/account/profile", async (req, res) => {
+  try {
+    const me = await signedRole(req, res)
+    if (!me) return
+    const name = String(req.body?.name || "").trim().slice(0, 80), phone = String(req.body?.phone || "").replace(/[^\d+]/g, "").slice(0, 16)
+    if (name.length < 2) return res.status(400).json({ ok: false, error: "Add your name." })
+    if (phone && !/^\+1\d{10}$/.test(phone)) return res.status(400).json({ ok: false, error: "Add a 10-digit phone number." })
+    if (me.role === "mover") {
+      await supabase.from("profiles").update({ full_name: name, phone_e164: phone || null }).eq("id", me.profileId)
+      if (phone) await supabase.from("movers").update({ phone }).ilike("email", me.user.email)
+    } else {
+      const { data: have } = await supabase.from("customers").select("id").eq("email", me.user.email).maybeSingle()
+      if (have) await supabase.from("customers").update({ full_name: name, phone: phone || null, updated_at: new Date().toISOString() }).eq("email", me.user.email)
+      else await supabase.from("customers").insert([{ id: me.user.id, email: me.user.email, full_name: name, phone: phone || null }])
+    }
+    return res.json({ ok: true, name, phone })
+  } catch (err) { console.error("/api/account/profile PUT error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// Notification and messaging settings for this account, on this side.
+app.get("/api/prefs", async (req, res) => {
+  try {
+    const me = await signedRole(req, res)
+    if (!me) return
+    prefsCache.delete(`${me.user.email}|${me.role}`)
+    return res.json({ ok: true, prefs: await getPrefs(me.user.email, me.role), required: { email: REQUIRED_EMAIL } })
+  } catch (err) { console.error("/api/prefs error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.put("/api/prefs", async (req, res) => {
+  try {
+    const me = await signedRole(req, res)
+    if (!me) return
+    const prefs = cleanPrefs(req.body?.prefs)
+    const { error } = await supabase.from("user_prefs").upsert({ user_email: me.user.email, role: me.role, prefs, updated_at: new Date().toISOString() }, { onConflict: "user_email,role" })
+    if (error) return res.status(500).json({ ok: false, error: "Couldn't save your settings. Please try again." })
+    prefsCache.delete(`${me.user.email}|${me.role}`)
+    return res.json({ ok: true, prefs })
+  } catch (err) { console.error("/api/prefs PUT error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// A customer's saved addresses.
+app.get("/api/addresses", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const { data } = await supabase.from("customer_addresses").select("id, label, address, created_at").ilike("user_email", user.email).order("created_at", { ascending: true })
+    return res.json({ ok: true, addresses: data || [] })
+  } catch (err) { console.error("/api/addresses error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.post("/api/addresses", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    const address = String(req.body?.address || "").trim().slice(0, 200), label = String(req.body?.label || "").trim().slice(0, 40)
+    if (address.length < 5) return res.status(400).json({ ok: false, error: "Type the full address." })
+    const { count } = await supabase.from("customer_addresses").select("id", { count: "exact", head: true }).ilike("user_email", user.email)
+    if ((count || 0) >= 20) return res.status(400).json({ ok: false, error: "You can save up to 20 addresses." })
+    const { data, error } = await supabase.from("customer_addresses").insert([{ user_email: user.email, label, address }]).select("id, label, address, created_at").single()
+    if (error) return res.status(500).json({ ok: false, error: "Couldn't save the address." })
+    return res.json({ ok: true, address: data })
+  } catch (err) { console.error("/api/addresses POST error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.delete("/api/addresses/:id", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    await supabase.from("customer_addresses").delete().eq("id", String(req.params.id)).ilike("user_email", user.email)
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/addresses DELETE error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+/* ---------- Availability ----------
+   A day is closed for a mover when they marked it unavailable, or when they already have as many
+   paid bookings that day as their crews can run. */
+async function closedDays(profileId, from, to) {
+  const [{ data: m }, { data: off }, { data: booked }] = await Promise.all([
+    supabase.from("profiles").select("email").eq("id", profileId).maybeSingle().then(async (r) => r.data?.email ? supabase.from("movers").select("crew_capacity").ilike("email", r.data.email).maybeSingle() : { data: null }),
+    supabase.from("mover_unavailable").select("day").eq("mover_profile_id", profileId).gte("day", from).lte("day", to),
+    supabase.from("leads").select("move_date").eq("mover_id", profileId).eq("status", "booked").gte("move_date", from).lte("move_date", to),
+  ])
+  const cap = Math.max(1, Number(m?.crew_capacity) || 1), per = {}
+  for (const b of booked || []) per[b.move_date] = (per[b.move_date] || 0) + 1
+  return { capacity: cap, off: (off || []).map((d) => d.day), full: Object.keys(per).filter((d) => per[d] >= cap) }
+}
+const addDays = (d, n) => { const x = new Date(d + "T12:00:00Z"); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10) }
+async function profileForListing(listingId) {
+  const { data: m } = await supabase.from("movers").select("email").eq("id", listingId).maybeSingle()
+  if (!m?.email) return null
+  const { data: p } = await supabase.from("profiles").select("id").eq("email", normalizeEmail(m.email)).maybeSingle()
+  return p?.id || null
+}
+// Public: which days a mover can't take, for the date picker. Dates only, nothing about customers.
+app.get("/api/movers/:id/closed-days", async (req, res) => {
+  try {
+    const pid = await profileForListing(String(req.params.id))
+    if (!pid) return res.json({ ok: true, closed: [] })
+    const from = ctToday(), to = addDays(from, 120), c = await closedDays(pid, from, to)
+    return res.json({ ok: true, closed: [...new Set([...c.off, ...c.full])].sort() })
+  } catch (err) { console.error("/api/movers/:id/closed-days error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+// The mover's own calendar settings.
+app.get("/api/mover/availability", async (req, res) => {
+  try {
+    const me = await signedRole({ ...req, query: { ...req.query, role: "mover" }, headers: req.headers }, res)
+    if (!me) return
+    const from = addDays(ctToday(), -400), to = addDays(ctToday(), 400), c = await closedDays(me.profileId, from, to)
+    return res.json({ ok: true, capacity: c.capacity, unavailable: c.off, full: c.full })
+  } catch (err) { console.error("/api/mover/availability error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.post("/api/mover/availability", async (req, res) => {
+  try {
+    const me = await signedRole({ ...req, query: { role: "mover" }, headers: req.headers, body: req.body }, res)
+    if (!me) return
+    const day = String(req.body?.day || ""), off = !!req.body?.off
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return res.status(400).json({ ok: false, error: "Pick a day." })
+    if (off) await supabase.from("mover_unavailable").upsert({ mover_profile_id: me.profileId, day }, { onConflict: "mover_profile_id,day" })
+    else await supabase.from("mover_unavailable").delete().eq("mover_profile_id", me.profileId).eq("day", day)
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/mover/availability POST error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+app.put("/api/mover/capacity", async (req, res) => {
+  try {
+    const me = await signedRole({ ...req, query: { role: "mover" }, headers: req.headers, body: req.body }, res)
+    if (!me) return
+    const n = Math.round(Number(req.body?.capacity))
+    if (!(n >= 1 && n <= 20)) return res.status(400).json({ ok: false, error: "Pick between 1 and 20 moves a day." })
+    const { error } = await supabase.from("movers").update({ crew_capacity: n }).ilike("email", me.user.email)
+    if (error) return res.status(500).json({ ok: false, error: "Couldn't save. Please try again." })
+    return res.json({ ok: true, capacity: n })
+  } catch (err) { console.error("/api/mover/capacity error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+/* ---------- Mover performance ----------
+   Only real numbers from this mover's requests and reviews. "Completed" means a paid booking whose
+   move day has passed. Prices are what was agreed in the offer, not money PackRocket collected. */
+app.get("/api/mover/stats", async (req, res) => {
+  try {
+    const me = await signedRole({ ...req, query: { role: "mover" }, headers: req.headers }, res)
+    if (!me) return
+    const range = String(req.query.range || "all"), today = ctToday()
+    const monthStart = today.slice(0, 8) + "01"
+    const lastMonthStart = addDays(monthStart, -1).slice(0, 8) + "01"
+    const [from, to] = range === "month" ? [monthStart, "9999"] : range === "last_month" ? [lastMonthStart, monthStart] : range === "90d" ? [addDays(today, -90), "9999"] : ["0000", "9999"]
+    const { data: all } = await supabase.from("leads").select("id, status, move_date, created_at, offered_at, decided_at, offer_total").eq("mover_id", me.profileId).limit(5000)
+    const inRange = (all || []).filter((l) => { const d = String(l.created_at).slice(0, 10); return d >= from && d < to })
+    const done = (l) => (l.status === "booked" || l.status === "completed") && l.move_date && l.move_date < today
+    const booked = inRange.filter((l) => l.status === "booked" || l.status === "completed")
+    const answered = inRange.filter((l) => l.offered_at || (l.status === "declined" && l.decided_at))
+    const respMins = answered.map((l) => (new Date(l.offered_at || l.decided_at) - new Date(l.created_at)) / 60000).filter((x) => x >= 0)
+    const completed = inRange.filter(done)
+    const { data: m } = await supabase.from("movers").select("id").ilike("email", me.user.email).maybeSingle()
+    const { data: revs } = m?.id ? await supabase.from("reviews").select("rating, created_at").eq("mover_id", m.id) : { data: [] }
+    const revIn = (revs || []).filter((r) => { const d = String(r.created_at).slice(0, 10); return d >= from && d < to })
+    // Completed moves per month for the last 6 months, by move day.
+    const months = []
+    for (let i = 5; i >= 0; i--) { const d = new Date(today + "T12:00:00Z"); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - i); months.push(d.toISOString().slice(0, 7)) }
+    const monthly = months.map((mo) => ({ month: mo, completed: (all || []).filter((l) => done(l) && l.move_date.slice(0, 7) === mo).length }))
+    return res.json({
+      ok: true, range,
+      requests: inRange.length,
+      booked: booked.length,
+      upcoming: (all || []).filter((l) => l.status === "booked" && l.move_date >= today).length,
+      completed: completed.length,
+      cancelled: inRange.filter((l) => l.status === "cancelled").length,
+      declined: inRange.filter((l) => l.status === "declined").length,
+      open: inRange.filter((l) => l.status === "sent" || l.status === "offered").length,
+      conversion: inRange.length ? booked.length / inRange.length : null,
+      responseMinutes: respMins.length ? respMins.reduce((a, b) => a + b, 0) / respMins.length : null,
+      rating: revIn.length ? revIn.reduce((a, r) => a + r.rating, 0) / revIn.length : null,
+      reviews: revIn.length,
+      agreedValue: completed.reduce((a, l) => a + (Number(l.offer_total) || 0), 0),
+      monthly,
+    })
+  } catch (err) { console.error("/api/mover/stats error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
 
 app.listen(PORT, () => {
