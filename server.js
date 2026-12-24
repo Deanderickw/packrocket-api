@@ -499,6 +499,10 @@ app.post(
           if (updErr) console.error("Supabase update error:", updErr)
         }
 
+        if (type === "checkout.session.completed" && event.data.object?.metadata?.kind === "booking_fee") {
+          await finalizeBooking(event.data.object.metadata.lead_id, event.data.object)
+          return
+        }
         if (type === "checkout.session.completed") {
           const session = event.data.object
           const customerId = session.customer
@@ -597,7 +601,7 @@ const PROTECTED_ROUTES = [
   /^\/api\/stripe\/(manage-billing|cancel-subscription)$/,
   /^\/api\/customer\/(me|update-profile|avatar|delete-account|saved-movers|moves|messages|reviews|mover-view|recently-viewed)$/,
   /^\/api\/reviews\/[^/]+\/(update|reply)$/,
-  /^\/api\/leads\/[^/]+\/(offer|decline|book|cancel|review)$/,
+  /^\/api\/leads\/[^/]+\/(offer|decline|book|cancel|review|checkout|confirm-payment)$/,
   /^\/api\/mover\/delete-account$/,
   // A customer's requests and the conversation about them.
   /^\/api\/leads$/,
@@ -776,6 +780,14 @@ app.post("/api/leads", async (req, res) => {
       })
     }
 
+    // A request has to say what's moving: at least one item in the truck.
+    const itemCount = items && typeof items === "object" && !Array.isArray(items)
+      ? Object.values(items).reduce((n, q) => n + (Number.isFinite(Number(q)) && Number(q) > 0 ? Math.floor(Number(q)) : 0), 0)
+      : Array.isArray(items) ? items.length : 0
+    if (itemCount < 1) {
+      return res.status(400).json({ ok: false, code: "TRUCK_EMPTY", error: "Your truck is empty. Add items to continue." })
+    }
+
     let moverEmail = ""
     let moverDisplayName = "Mover"
     let supabaseMoverId = null
@@ -940,10 +952,27 @@ app.get("/api/mover/unread", async (req, res) => {
     const user = await signedInUser(req)
     if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
     const { data: prof } = await supabase.from("profiles").select("id").ilike("email", user.email).maybeSingle()
-    if (!prof?.id) return res.json({ ok: true, requests: 0 })
+    if (!prof?.id) return res.json({ ok: true, requests: 0, messages: 0 })
     const { count } = await supabase.from("leads").select("id", { count: "exact", head: true }).eq("mover_id", prof.id).is("mover_seen_at", null).eq("status", "sent")
-    return res.json({ ok: true, requests: count || 0 })
+    return res.json({ ok: true, requests: count || 0, messages: await unreadMessages("mover_id", prof.id, "customer") })
   } catch (err) { console.error("/api/mover/unread error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
+})
+
+// Unread messages from the other side, across this account's own requests only.
+async function unreadMessages(col, value, from) {
+  const q = supabase.from("leads").select("id")
+  const { data: leads } = await (col === "customer_email" ? q.ilike(col, value) : q.eq(col, value)).limit(500)
+  const ids = (leads || []).map((l) => l.id)
+  if (!ids.length) return 0
+  const { count } = await supabase.from("lead_messages").select("id", { count: "exact", head: true }).in("lead_id", ids).eq("sender_type", from).is("read_at", null)
+  return count || 0
+}
+app.get("/api/customer/unread", async (req, res) => {
+  try {
+    const user = await signedInUser(req)
+    if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
+    return res.json({ ok: true, messages: await unreadMessages("customer_email", normalizeEmail(user.email), "mover") })
+  } catch (err) { console.error("/api/customer/unread error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
 
 /* ------------------ Booking confirmation email (customer-facing) ------------------
@@ -1457,6 +1486,13 @@ app.get("/api/leads/:id/messages", async (req, res) => {
       await supabase.from("lead_messages").update({ read_at: new Date().toISOString() }).in("id", unreadIds)
     }
 
+    // The mover's truck paint and lettering, so the chat looks like their truck.
+    let listing = null, logo = ""
+    if (moverEmail) {
+      const { data: l } = await supabase.from("movers").select("id, truck_color, truck_font, truck_line1, truck_line2").eq("email", moverEmail).maybeSingle()
+      const { data: p } = await supabase.from("profiles").select("logo_url").eq("id", lead.mover_id).maybeSingle()
+      listing = l; logo = p?.logo_url || ""
+    }
     return res.json({
       ok: true,
       lead: {
@@ -1465,6 +1501,13 @@ app.get("/api/leads/:id/messages", async (req, res) => {
         customerName: lead.customer_name,
         customerPhone: lead.customer_phone,
         moveDate: lead.move_date,
+        status: lead.status,
+        listingId: listing?.id || null,
+        truckColor: listing?.truck_color || "",
+        truckFont: listing?.truck_font || "",
+        truckLine1: listing?.truck_line1 || "",
+        truckLine2: listing?.truck_line2 || "",
+        moverLogo: logo,
       },
       viewerRole: isMover ? "mover" : "customer",
       messages: rows || [],
@@ -1512,8 +1555,8 @@ app.post("/api/leads/:id/messages", async (req, res) => {
     // Bump sent_status so mover-side lead lists reflect an active thread.
     await supabase.from("leads").update({ sent_status: "sent" }).eq("id", id)
     const preview = trimmedBody.length > 90 ? trimmedBody.slice(0, 87) + "…" : trimmedBody
-    if (senderType === "mover") sendPush(lead.customer_email, `Message from ${moverName}`, preview, `/request/${id}`)
-    else sendPush(moverEmail, `Message from ${String(lead.customer_name || "your customer").split(" ")[0]}`, preview, `/job/${id}`)
+    if (senderType === "mover") sendPush(lead.customer_email, `${moverName} sent you a message.`, preview, `/thread?lead=${id}`)
+    else sendPush(moverEmail, `${String(lead.customer_name || "Your customer").split(" ")[0]} sent you a message.`, preview, `/thread?lead=${id}`)
 
     // Email the OTHER party so nobody has to keep the app open to
     // know they got a reply — mover replies email the customer,
@@ -1623,7 +1666,7 @@ app.post("/api/leads/:id/offer", async (req, res) => {
     }
     const { error } = await supabase.from("leads").update(update).eq("id", lead.id)
     if (error) return res.status(500).json({ ok: false, error: "Couldn't save the offer" })
-    sendPush(lead.customer_email, `${moverName} sent you a price`, "Tap to see their offer for your move.", `/request/${lead.id}`)
+    sendPush(lead.customer_email, `${moverName} accepted your moving request`, `They sent you a pricing offer${t ? ` of ${usd(t)}` : ""}. Tap to review and book.`, `/request/${lead.id}`)
     await notify(lead.customer_email, `${moverName} can take your move`,
       `${moverName} answered your PackRocket request for ${lead.move_date}.\n\n` +
       `Price: ${pricing === "hourly" ? `${usd(r)} an hour, about ${h} hours (about ${usd(t)})` : `${usd(t)} fixed`}\n` +
@@ -1657,32 +1700,116 @@ app.post("/api/leads/:id/decline", async (req, res) => {
 })
 
 /* Customer books the mover's offer. */
+/* -------------------- Booking: the customer pays the PackRocket fee, then the move is booked ----------
+   1. The customer accepts an offer: the app asks for a Stripe Checkout page for the fee.
+   2. They pay there (card or Apple Pay). Stripe tells us (webhook) and the app asks us to check (confirm).
+   3. Only once Stripe says the payment is paid is the move booked, once, and both sides told.
+   Turning the fee off (BOOKING_FEE_REQUIRED=false) books without payment, for testing only. */
+const FEE_CENTS = 149
+const feeRequired = () => process.env.BOOKING_FEE_REQUIRED !== "false"
+const API_BASE = () => process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"
+
+async function finalizeBooking(leadId, session) {
+  if (!leadId) return { booked: false }
+  const paid = !session || (session.payment_status === "paid" && session.metadata?.lead_id === leadId && Number(session.amount_total) >= FEE_CENTS)
+  if (!paid) return { booked: false }
+  const now = new Date().toISOString()
+  // Only an offered request becomes booked, so a second webhook or a second confirm does nothing.
+  const { data: rows, error } = await supabase.from("leads")
+    .update({ status: "booked", booked_at: now, decided_at: now, booking_fee_cents: session ? Number(session.amount_total) : 0, booking_payment_id: session ? String(session.payment_intent || session.id) : null })
+    .eq("id", leadId).eq("status", "offered").select("id")
+  if (error) { console.error("Booking update failed:", error.message); return { booked: false } }
+  if (!rows?.length) {
+    const { data: l } = await supabase.from("leads").select("status").eq("id", leadId).maybeSingle()
+    return { booked: l?.status === "booked", already: true }
+  }
+  const ctx = await loadLeadWithContacts(leadId)
+  if (ctx) {
+    const { lead, moverEmail, moverName } = ctx, first = String(lead.customer_name || "Your customer").split(" ")[0], when = prettyMoveDate(lead.move_date)
+    try { await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I booked you for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }]) } catch {}
+    await notifyInApp(lead.customer_email, "booked", "Your move is officially booked!", `${moverName} is booked for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.`, `/request/${lead.id}`)
+    await notifyInApp(moverEmail, "booked", `${first} accepted your offer`, `Your move on ${when} is confirmed. The booking fee is paid.`, `/job/${lead.id}`)
+    await notify(lead.customer_email, "Your move is officially booked!", `${moverName} is booked for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}${lead.offer_total ? ` at ${usd(lead.offer_total)}` : ""}.\n\nMessage them in the PackRocket app.\n\n– PackRocket`)
+    await notify(moverEmail, `Booked: ${first} on ${when}`, `${first} accepted your offer for ${when}${lead.offer_total ? ` at ${usd(lead.offer_total)}` : ""}. The booking fee is paid.\n\nTheir phone number is in the PackRocket app now.\n\n– PackRocket`)
+  }
+  return { booked: true }
+}
+
+// Step 1: the fee's payment page. An open page is reused, so the customer can't be charged twice.
+app.post("/api/leads/:id/checkout", async (req, res) => {
+  try {
+    const ctx = await leadForActor(req, res, "customer")
+    if (!ctx) return
+    const { lead, moverName } = ctx
+    if (lead.status === "booked") return res.json({ ok: true, booked: true })
+    if (lead.status !== "offered") return res.status(409).json({ ok: false, error: "There's no offer to book yet." })
+    if (!feeRequired()) { await finalizeBooking(lead.id, null); return res.json({ ok: true, booked: true }) }
+    const { data: row } = await supabase.from("leads").select("booking_checkout_id").eq("id", lead.id).maybeSingle()
+    if (row?.booking_checkout_id) {
+      const old = await stripe.checkout.sessions.retrieve(row.booking_checkout_id).catch(() => null)
+      if (old?.payment_status === "paid") { const r = await finalizeBooking(lead.id, old); return res.json({ ok: true, booked: r.booked }) }
+      if (old?.status === "open" && old.url) return res.json({ ok: true, url: old.url })
+    }
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+      line_items: [{ quantity: 1, price_data: { currency: "usd", unit_amount: FEE_CENTS, product_data: { name: "PackRocket booking fee", description: `Books ${moverName} for ${prettyMoveDate(lead.move_date)}` } } }],
+      customer_email: lead.customer_email || undefined,
+      metadata: { kind: "booking_fee", lead_id: lead.id },
+      payment_intent_data: { metadata: { kind: "booking_fee", lead_id: lead.id } },
+      success_url: `${API_BASE()}/open/booked/${lead.id}`,
+      cancel_url: `${API_BASE()}/open/request/${lead.id}`,
+      expires_at: Math.floor(Date.now() / 1000) + 31 * 60,
+    }, { idempotencyKey: `booking-fee-${lead.id}-${Math.floor(Date.now() / (31 * 60 * 1000))}` })
+    await supabase.from("leads").update({ booking_checkout_id: session.id }).eq("id", lead.id)
+    return res.json({ ok: true, url: session.url })
+  } catch (err) {
+    console.error("/api/leads/:id/checkout error:", err?.message)
+    return res.status(500).json({ ok: false, error: "We couldn't open the payment page. Please try again." })
+  }
+})
+
+// Step 2: back from the payment page. We ask Stripe ourselves; the app's word isn't enough.
+app.post("/api/leads/:id/confirm-payment", async (req, res) => {
+  try {
+    const ctx = await leadForActor(req, res, "customer")
+    if (!ctx) return
+    const { data: row } = await supabase.from("leads").select("status, booking_checkout_id").eq("id", ctx.lead.id).maybeSingle()
+    if (row?.status === "booked") return res.json({ ok: true, booked: true })
+    if (!row?.booking_checkout_id) return res.json({ ok: true, booked: false })
+    const session = await stripe.checkout.sessions.retrieve(row.booking_checkout_id)
+    const r = await finalizeBooking(ctx.lead.id, session)
+    return res.json({ ok: true, booked: r.booked, paid: session.payment_status === "paid" })
+  } catch (err) {
+    console.error("/api/leads/:id/confirm-payment error:", err?.message)
+    return res.status(500).json({ ok: false, error: "We couldn't check your payment. If you paid, your booking will show up in a minute." })
+  }
+})
+
+// The old one-tap booking. With the fee on (the default), booking goes through the payment page.
 app.post("/api/leads/:id/book", async (req, res) => {
   try {
     const ctx = await leadForActor(req, res, "customer")
     if (!ctx) return
-    const { lead, moverEmail, moverName } = ctx
-    if (lead.status !== "offered") {
-      return res.status(409).json({ ok: false, error: lead.status === "booked" ? "This move is already booked." : "There's no offer to book yet." })
-    }
-    if (process.env.BOOKING_FEE_REQUIRED === "true") {
-      return res.status(402).json({ ok: false, code: "PAYMENT_REQUIRED", error: "Pay the booking fee to book." })
-    }
-    const { error } = await supabase.from("leads").update({ status: "booked", booked_at: new Date().toISOString(), decided_at: new Date().toISOString(), booking_fee_cents: 0 }).eq("id", lead.id)
-    if (error) return res.status(500).json({ ok: false, error: "Couldn't book" })
-    try {
-      await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I booked you for ${prettyMoveDate(lead.move_date)}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }])
-    } catch {}
-    sendPush(moverEmail, "You're booked!", `${String(lead.customer_name || "A customer").split(" ")[0]} booked you for ${prettyMoveDate(lead.move_date)}.`, `/job/${lead.id}`)
-    await notify(moverEmail, `Booked: ${lead.customer_name} on ${lead.move_date}`,
-      `${lead.customer_name} booked ${moverName} for ${lead.move_date} at ${usd(lead.offer_total)}.\n\n` +
-      `Phone: ${lead.customer_phone}\nMessage them in the PackRocket app.\n\n– The PackRocket Team`)
-    return res.json({ ok: true, status: "booked" })
+    if (ctx.lead.status === "booked") return res.json({ ok: true, status: "booked" })
+    if (ctx.lead.status !== "offered") return res.status(409).json({ ok: false, error: "There's no offer to book yet." })
+    if (feeRequired()) return res.status(402).json({ ok: false, code: "PAYMENT_REQUIRED", error: "Pay the booking fee to book." })
+    const r = await finalizeBooking(ctx.lead.id, null)
+    return res.json({ ok: true, status: r.booked ? "booked" : ctx.lead.status })
   } catch (err) {
     console.error("/api/leads/:id/book error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
   }
 })
+
+// Where the payment page sends people back to: straight into the app.
+for (const [path, target] of [["booked", (id) => `packrocket://booked?lead=${id}`], ["request", (id) => `packrocket://request/${id}`]]) {
+  app.get(`/open/${path}/:id`, (req, res) => {
+    const id = String(req.params.id || "")
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(404).send("Not found")
+    const url = target(id)
+    res.set("content-type", "text/html").send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Back to PackRocket</title><body style="font-family:-apple-system,system-ui,sans-serif;max-width:420px;margin:0 auto;padding:40px 24px;text-align:center;color:#10261A"><h2>Back to PackRocket…</h2><a href="${url}" style="display:inline-block;margin-top:12px;background:#00853E;color:#fff;text-decoration:none;font-weight:700;padding:14px 28px;border-radius:12px">Open PackRocket</a><script>location.href=${JSON.stringify(url)}</script></body>`)
+  })
+}
 
 /* Customer cancels a request or a booking. */
 app.post("/api/leads/:id/cancel", async (req, res) => {
@@ -1806,12 +1933,31 @@ async function sendReviewReminders() {
   }
   return sent
 }
+// The day before a booked move, both sides get a reminder (once).
+async function sendMoveReminders() {
+  const d = new Date(Date.now() + 24 * 3600 * 1000).toLocaleDateString("en-CA", { timeZone: "America/Chicago" })
+  const { data: leads } = await supabase.from("leads").select("id").eq("status", "booked").eq("move_date", d).is("move_reminded_at", null).limit(100)
+  let n = 0
+  for (const { id } of leads || []) {
+    const { data: claimed } = await supabase.from("leads").update({ move_reminded_at: new Date().toISOString() }).eq("id", id).is("move_reminded_at", null).select("id")
+    if (!claimed?.length) continue
+    const ctx = await loadLeadWithContacts(id)
+    if (!ctx) continue
+    const { lead, moverEmail, moverName } = ctx, at = lead.offer_window ? `, ${lead.offer_window}` : ""
+    await notifyInApp(lead.customer_email, "move_reminder", "Your move is tomorrow", `${moverName} is coming tomorrow${at}.`, `/request/${id}`)
+    await notifyInApp(moverEmail, "move_reminder", "You have a move tomorrow", `${String(lead.customer_name || "Your customer").split(" ")[0]}'s move is tomorrow${at}.`, `/job/${id}`)
+    n++
+  }
+  return n
+}
+setTimeout(() => sendMoveReminders().catch((e) => console.error("Move reminders failed:", e?.message)), 90_000)
+setInterval(() => sendMoveReminders().catch((e) => console.error("Move reminders failed:", e?.message)), 60 * 60_000)
 setTimeout(() => sendReviewReminders().catch((e) => console.error("Review reminders failed:", e?.message)), 60_000)
 setInterval(() => sendReviewReminders().catch((e) => console.error("Review reminders failed:", e?.message)), 60 * 60_000)
 // Lets an outside scheduler wake the server and send reminders: GET /api/cron/review-reminders?key=CRON_SECRET
 app.get("/api/cron/review-reminders", async (req, res) => {
   if (!process.env.CRON_SECRET || req.query.key !== process.env.CRON_SECRET) return res.status(404).json({ ok: false })
-  try { return res.json({ ok: true, sent: await sendReviewReminders() }) } catch (e) { return res.status(500).json({ ok: false }) }
+  try { return res.json({ ok: true, sent: await sendReviewReminders(), moveReminders: await sendMoveReminders() }) } catch (e) { return res.status(500).json({ ok: false }) }
 })
 
 /* -------------------- Submit a review -------------------- */
@@ -4415,6 +4561,7 @@ app.post("/api/admin/mover-review", express.urlencoded({ extended: false }), asy
     if (!m) return res.status(404).send("Not found")
     if (act === "verify") {
       await supabase.from("movers").update({ verified: true }).eq("id", id)
+      await notifyInApp(m.email, "mover_verified", "You're PackRocket verified", "Your profile now shows the PackRocket verified badge.", "/pro")
       return res.set("content-type", "text/html").send(reviewPage("Marked as verified", `<p>${esc(m.name)} now shows the PackRocket verified badge.</p>`))
     }
     const approve = act === "approve"
