@@ -1399,7 +1399,10 @@ app.get("/api/messages", async (req, res) => {
       }
     })
 
-    return res.json({ ok: true, messages: withThread })
+    // Moves this mover took off their own history.
+    const { data: gone } = withThread.length ? await supabase.from("thread_state").select("lead_id").eq("user_email", email).in("lead_id", withThread.map((l) => l.id)).not("history_hidden_at", "is", null) : { data: [] }
+    const hiddenIds = new Set((gone || []).map((g) => g.lead_id))
+    return res.json({ ok: true, messages: withThread.filter((l) => !hiddenIds.has(l.id)) })
   } catch (err) {
     console.error("/api/messages error:", err)
     return res.status(500).json({ ok: false, error: "Server error" })
@@ -3880,7 +3883,10 @@ app.get("/api/customer/moves", async (req, res) => {
   try {
     const email = normalizeEmail(req.query.email)
     if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
-    const leads = await fetchCustomerLeads(email)
+    let leads = await fetchCustomerLeads(email)
+    const { data: gone } = leads.length ? await supabase.from("thread_state").select("lead_id").eq("user_email", email).in("lead_id", leads.map((l) => l.id)).not("history_hidden_at", "is", null) : { data: [] }
+    const hiddenIds = new Set((gone || []).map((g) => g.lead_id))
+    leads = leads.filter((l) => !hiddenIds.has(l.id))
     const today = new Date().toISOString().slice(0, 10)
     return res.json({
       ok: true,
@@ -4793,8 +4799,15 @@ app.post("/api/threads/:id/state", async (req, res) => {
     const isCustomer = ctx.lead.customer_email && normalizeEmail(ctx.lead.customer_email) === user.email
     if (!isMover && !isCustomer) return res.status(403).json({ ok: false, error: "This conversation belongs to a different account." })
     const action = String(req.body?.action || ""), now = new Date().toISOString()
-    const patch = action === "archive" ? { archived_at: now } : action === "unarchive" ? { archived_at: null, hidden_at: null } : action === "remove" ? { hidden_at: now } : null
+    const patch = action === "archive" ? { archived_at: now } : action === "unarchive" ? { archived_at: null, hidden_at: null } : action === "remove" ? { hidden_at: now } : action === "remove_history" ? { history_hidden_at: now } : null
     if (!patch) return res.status(400).json({ ok: false, error: "Unknown action" })
+    // Only finished, declined or cancelled moves can come off a history. Active ones are cancelled first.
+    if (action === "remove_history") {
+      const st = ctx.lead.status, past = ctx.lead.move_date && ctx.lead.move_date < ctToday()
+      if (!(["cancelled", "declined", "completed"].includes(st) || (st === "booked" && past))) {
+        return res.status(409).json({ ok: false, code: "STILL_ACTIVE", error: "This move is still active. Cancel it first, or wait until the move is done." })
+      }
+    }
     await supabase.from("thread_state").upsert({ lead_id: ctx.lead.id, user_email: user.email, ...patch, updated_at: now }, { onConflict: "lead_id,user_email" })
     // Archiving or removing counts as having seen it, so the badge clears.
     if (action !== "unarchive") await supabase.from("lead_messages").update({ read_at: now }).eq("lead_id", ctx.lead.id).eq("sender_type", isMover ? "customer" : "mover").is("read_at", null)
@@ -4820,18 +4833,31 @@ app.put("/api/account/profile", async (req, res) => {
   try {
     const me = await signedRole(req, res)
     if (!me) return
-    const name = String(req.body?.name || "").trim().slice(0, 80), phone = String(req.body?.phone || "").replace(/[^\d+]/g, "").slice(0, 16)
-    if (name.length < 2) return res.status(400).json({ ok: false, error: "Add your name." })
-    if (phone && !/^\+1\d{10}$/.test(phone)) return res.status(400).json({ ok: false, error: "Add a 10-digit phone number." })
+    const b = req.body || {}, has = (k) => Object.prototype.hasOwnProperty.call(b, k)
+    const name = String(b.name || "").trim().slice(0, 80), phone = String(b.phone || "").replace(/[^\d+]/g, "").slice(0, 16), business = String(b.business || "").trim().slice(0, 80)
+    if (has("name") && name.length < 2) return res.status(400).json({ ok: false, error: "Add your name." })
+    if (has("phone") && phone && !/^\+1\d{10}$/.test(phone)) return res.status(400).json({ ok: false, error: "Add a 10-digit phone number." })
+    if (has("business") && me.role !== "mover") return res.status(403).json({ ok: false, error: "Only mover accounts have a business name." })
+    if (has("business") && business.length < 2) return res.status(400).json({ ok: false, error: "Add your business name." })
     if (me.role === "mover") {
-      await supabase.from("profiles").update({ full_name: name, phone_e164: phone || null }).eq("id", me.profileId)
-      if (phone) await supabase.from("movers").update({ phone }).ilike("email", me.user.email)
+      const p = {}
+      if (has("name")) p.full_name = name
+      if (has("phone")) p.phone_e164 = phone || null
+      if (has("business")) p.business_name = business
+      if (Object.keys(p).length) await supabase.from("profiles").update(p).eq("id", me.profileId)
+      const m = {}
+      if (has("phone") && phone) m.phone = phone
+      if (has("business")) m.name = business
+      if (Object.keys(m).length) await supabase.from("movers").update(m).ilike("email", me.user.email)
     } else {
-      const { data: have } = await supabase.from("customers").select("id").eq("email", me.user.email).maybeSingle()
-      if (have) await supabase.from("customers").update({ full_name: name, phone: phone || null, updated_at: new Date().toISOString() }).eq("email", me.user.email)
-      else await supabase.from("customers").insert([{ id: me.user.id, email: me.user.email, full_name: name, phone: phone || null }])
+      const c = { updated_at: new Date().toISOString() }
+      if (has("name")) c.full_name = name
+      if (has("phone")) c.phone = phone || null
+      const { data: hasRow } = await supabase.from("customers").select("id").eq("email", me.user.email).maybeSingle()
+      if (hasRow) await supabase.from("customers").update(c).eq("email", me.user.email)
+      else await supabase.from("customers").insert([{ id: me.user.id, email: me.user.email, full_name: c.full_name || "", phone: c.phone || null }])
     }
-    return res.json({ ok: true, name, phone })
+    return res.json({ ok: true })
   } catch (err) { console.error("/api/account/profile PUT error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
 
@@ -4972,7 +4998,12 @@ app.get("/api/mover/stats", async (req, res) => {
     // Completed moves per month for the last 6 months, by move day.
     const months = []
     for (let i = 5; i >= 0; i--) { const d = new Date(today + "T12:00:00Z"); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - i); months.push(d.toISOString().slice(0, 7)) }
-    const monthly = months.map((mo) => ({ month: mo, completed: (all || []).filter((l) => done(l) && l.move_date.slice(0, 7) === mo).length }))
+    const monthly = months.map((mo) => ({
+      month: mo,
+      completed: (all || []).filter((l) => done(l) && l.move_date.slice(0, 7) === mo).length,
+      requests: (all || []).filter((l) => String(l.created_at).slice(0, 7) === mo).length,
+      booked: (all || []).filter((l) => (l.status === "booked" || l.status === "completed") && String(l.created_at).slice(0, 7) === mo).length,
+    }))
     return res.json({
       ok: true, range,
       requests: inRange.length,
