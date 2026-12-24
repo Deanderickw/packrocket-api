@@ -32,6 +32,21 @@ function getSupabaseAuth() {
 }
 
 const resend = new Resend(process.env.RESEND_API_KEY)
+// Every email goes through here, so each attempt is written down: "accepted" once the email
+// service takes it (that is not yet "delivered"), or "failed" with the service's own reason.
+// The email library reports refusals in its answer instead of raising an error, which is why
+// failures used to go unnoticed.
+{
+  const send = resend.emails.send.bind(resend.emails)
+  resend.emails.send = async (opts) => {
+    let r
+    try { r = await send(opts) } catch (e) { r = { data: null, error: { message: e?.message || String(e) } } }
+    const to = [].concat(opts?.to || []).join(", ").slice(0, 300), subject = String(opts?.subject || "").slice(0, 200)
+    if (r?.error) console.error(`[email] FAILED to ${to} (${subject}): ${r.error.name || ""} ${r.error.message || JSON.stringify(r.error)}`)
+    supabase.from("email_log").insert([{ to_email: to, subject, provider_id: r?.data?.id || null, status: r?.data?.id ? "accepted" : "failed", error: r?.error ? `${r.error.name || ""} ${r.error.message || JSON.stringify(r.error)}`.trim().slice(0, 500) : null }]).then(() => {}, () => {})
+    return r
+  }
+}
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -422,6 +437,25 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 )
+
+/* ---------- RESEND WEBHOOK: delivery results for each email (before express.json) ----------
+   In Resend: Webhooks -> Add endpoint -> https://packrocket-api.onrender.com/api/webhooks/resend,
+   events email.delivered, email.bounced, email.complained, email.delivery_delayed. Put its
+   signing secret (whsec_...) in Render as RESEND_WEBHOOK_SECRET. Unsigned calls are ignored. */
+app.post("/api/webhooks/resend", express.raw({ type: "*/*" }), async (req, res) => {
+  try {
+    const secret = process.env.RESEND_WEBHOOK_SECRET || ""
+    const id = req.get("svix-id") || "", ts = req.get("svix-timestamp") || "", sigs = (req.get("svix-signature") || "").split(" ")
+    if (!secret || !id || !ts || Math.abs(Date.now() / 1000 - Number(ts)) > 300) return res.status(400).end()
+    const key = Buffer.from(secret.replace(/^whsec_/, ""), "base64")
+    const want = require("crypto").createHmac("sha256", key).update(`${id}.${ts}.${req.body.toString("utf8")}`).digest("base64")
+    if (!sigs.some((x) => { const v = x.split(",")[1] || ""; return v.length === want.length && require("crypto").timingSafeEqual(Buffer.from(v), Buffer.from(want)) })) return res.status(400).end()
+    const ev = JSON.parse(req.body.toString("utf8"))
+    const status = { "email.delivered": "delivered", "email.bounced": "bounced", "email.complained": "complained", "email.delivery_delayed": "delayed" }[ev?.type]
+    if (status && ev?.data?.email_id) await supabase.from("email_log").update({ status, error: status === "bounced" ? String(ev.data?.bounce?.message || "bounced").slice(0, 500) : null }).eq("provider_id", ev.data.email_id)
+    return res.json({ ok: true })
+  } catch (e) { console.error("Resend webhook error:", e?.message); return res.status(400).end() }
+})
 
 /* ---------- STRIPE WEBHOOK: must be BEFORE express.json ---------- */
 
@@ -861,6 +895,7 @@ app.post("/api/leads", async (req, res) => {
       })
       providerId = r?.data?.id || null
     } catch (mailErr) { console.error("New request email failed (request is saved):", mailErr?.message) }
+    // Later bumps of sent_status by messages don't hide this: email_provider_id stays empty unless accepted.
     await supabase.from("leads").update({ sent_status: providerId ? "sent" : "saved", sent_at: new Date().toISOString(), email_provider_id: providerId }).eq("id", leadId)
 
     return res.json({ ok: true, leadId })
