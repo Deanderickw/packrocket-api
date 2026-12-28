@@ -1934,7 +1934,7 @@ app.post("/api/leads/:id/hire", async (req, res) => {
     // Don't accept a day the mover's crews have filled since the offer.
     if (lead.move_date) {
       const c = await closedDays(lead.mover_id, lead.move_date, lead.move_date)
-      if (c.full.includes(lead.move_date)) return res.status(409).json({ ok: false, code: "DATE_FULL", error: `${moverName} is fully booked that day now. Message them to pick another date.` })
+      if (c.full.includes(lead.move_date)) return res.status(409).json({ ok: false, code: "DATE_FULL", error: `${moverName} has no more room that day now. Message them to pick another date.` })
     }
     const r = await finalizeHire(lead.id)
     return res.json({ ok: true, status: r.booked ? "booked" : lead.status })
@@ -1982,7 +1982,7 @@ app.post("/api/leads/:id/cancel", async (req, res) => {
     await supabase.from("leads").update({ status: "cancelled", decided_at: new Date().toISOString() }).eq("id", lead.id)
     sendPush(moverEmail, "A move was canceled", `${String(lead.customer_name || "A customer").split(" ")[0]} canceled the move on ${prettyMoveDate(lead.move_date)}.`, `/job/${lead.id}`, "cancellations", "mover")
     await notifyPref(moverEmail, "mover", "cancellations", `Canceled: ${lead.customer_name} on ${lead.move_date}`,
-      `${lead.customer_name} canceled their ${lead.status === "booked" ? "booking" : "request"} for ${lead.move_date}. That day is open again.\n\n– The PackRocket Team`)
+      `${lead.customer_name} canceled their ${lead.status === "booked" ? "move" : "request"} for ${lead.move_date}. That day is open again.\n\n– The PackRocket Team`)
     return res.json({ ok: true, status: "cancelled" })
   } catch (err) {
     console.error("/api/leads/:id/cancel error:", err)
@@ -2032,7 +2032,7 @@ app.post("/api/leads/:id/review", async (req, res) => {
     const ctx = await leadForActor(req, res, "customer")
     if (!ctx) return
     const { lead, moverEmail, moverName } = ctx
-    if (!["booked", "completed"].includes(lead.status)) return res.status(409).json({ ok: false, error: "You can review a mover after a booked move." })
+    if (!["booked", "completed"].includes(lead.status)) return res.status(409).json({ ok: false, error: "You can review a mover after a move you hired them for." })
     if (!lead.move_date || lead.move_date > todayCT()) return res.status(409).json({ ok: false, error: "You can leave a review once your move day comes." })
     const rating = Math.round(Number(req.body?.rating))
     if (!(rating >= 1 && rating <= 5)) return res.status(400).json({ ok: false, error: "Pick 1 to 5 stars." })
