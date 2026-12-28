@@ -521,7 +521,7 @@ app.post(
         }
 
         if (type === "checkout.session.completed" && event.data.object?.metadata?.kind === "booking_fee") {
-          await finalizeBooking(event.data.object.metadata.lead_id, event.data.object)
+          await finalizeConnect(event.data.object.metadata.lead_id, event.data.object)
           return
         }
         if (type === "checkout.session.completed") {
@@ -619,7 +619,7 @@ const LIMITS = [
   ["POST", /^\/api\/leads$/, 15, 60 * MIN, false],
   ["POST", /^\/api\/leads\/[^/]+\/messages$|^\/api\/message$/, 60, 10 * MIN, false],
   ["POST", /^\/api\/(upload-|customer\/avatar)/, 30, 10 * MIN, false],
-  ["POST", /^\/api\/leads\/[^/]+\/(checkout|confirm-payment|book)$/, 30, 10 * MIN, false],
+  ["POST", /^\/api\/leads\/[^/]+\/(checkout|confirm-payment|book|hire)$/, 30, 10 * MIN, false],
   ["POST", /^\/api\/(reports|support|reviews|search-count\/increment)/, 20, 10 * MIN, false],
   ["GET", /^\/api\/(movers|places)/, 300, 5 * MIN, false],
 ]
@@ -659,7 +659,7 @@ const PROTECTED_ROUTES = [
   /^\/api\/stripe\/(manage-billing|cancel-subscription)$/,
   /^\/api\/customer\/(me|update-profile|avatar|delete-account|saved-movers|moves|messages|reviews|mover-view|recently-viewed)$/,
   /^\/api\/reviews\/[^/]+\/(update|reply)$/,
-  /^\/api\/leads\/[^/]+\/(offer|decline|book|cancel|review|checkout|confirm-payment)$/,
+  /^\/api\/leads\/[^/]+\/(offer|decline|book|hire|cancel|review|checkout|confirm-payment)$/,
   /^\/api\/mover\/delete-account$/,
   // A customer's requests and the conversation about them.
   /^\/api\/leads$/,
@@ -1400,7 +1400,7 @@ app.get("/api/messages", async (req, res) => {
 
     let { data: leads, error } = await supabase
       .from("leads")
-      .select("id, mover_seen_at, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at")
+      .select("id, mover_seen_at, customer_name, customer_phone, customer_email, move_date, pickup_address, dropoff_address, home_size, notes, photo_urls, preferred_time, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at, connected_at")
       .eq("mover_id", profile.id)
       .order("created_at", { ascending: false })
       .limit(500)
@@ -1455,8 +1455,12 @@ app.get("/api/messages", async (req, res) => {
       } catch {
         photoUrls = []
       }
+      const linked = isConnected(l)
       return {
         ...l,
+        customer_phone: linked ? l.customer_phone : "",
+        customer_email: linked ? l.customer_email : "",
+        connected: linked,
         photo_urls: photoUrls,
         lastMessage: lastByLead[l.id]
           ? { body: lastByLead[l.id].body, senderType: lastByLead[l.id].sender_type, createdAt: lastByLead[l.id].created_at }
@@ -1503,7 +1507,7 @@ app.get("/api/messages", async (req, res) => {
 async function loadLeadWithContacts(leadId) {
   const { data: lead } = await supabase
     .from("leads")
-    .select("id, mover_id, customer_name, customer_phone, customer_email, notes, move_date, created_at, status, offer_total, offer_pricing, offer_window")
+    .select("id, mover_id, customer_name, customer_phone, customer_email, notes, move_date, created_at, status, offer_total, offer_pricing, offer_window, connected_at")
     .eq("id", leadId)
     .maybeSingle()
   if (!lead) return null
@@ -1597,9 +1601,10 @@ app.get("/api/leads/:id/messages", async (req, res) => {
         id: lead.id,
         moverName,
         customerName: lead.customer_name,
-        customerPhone: lead.customer_phone,
+        customerPhone: isConnected(lead) ? lead.customer_phone : "",
         moveDate: lead.move_date,
         status: lead.status,
+        locked: feeRequired() && !isConnected(lead),
         listingId: listing?.id || null,
         truckColor: listing?.truck_color || "",
         truckFont: listing?.truck_font || "",
@@ -1642,6 +1647,10 @@ app.post("/api/leads/:id/messages", async (req, res) => {
     }
 
     const senderType = isMover ? "mover" : "customer"
+    // Messaging opens once the customer pays the $1.49 fee to connect.
+    if (feeRequired() && !isConnected(lead) && !["cancelled", "declined"].includes(lead.status)) {
+      return res.status(403).json({ ok: false, code: "NOT_CONNECTED", error: isMover ? "Messaging opens once the customer connects with you." : `Connect with ${moverName} to message them.` })
+    }
     // A cancelled or declined move's chat stays readable but takes no new messages.
     if (["cancelled", "declined"].includes(lead.status)) {
       return res.status(409).json({ ok: false, code: "THREAD_CLOSED", error: "This move was cancelled, so the conversation is closed." })
@@ -1770,12 +1779,12 @@ app.post("/api/leads/:id/offer", async (req, res) => {
     }
     const { error } = await supabase.from("leads").update(update).eq("id", lead.id)
     if (error) return res.status(500).json({ ok: false, error: "Couldn't save the offer" })
-    sendPush(lead.customer_email, `${moverName} accepted your moving request`, `They sent you a pricing offer${t ? ` of ${usd(t)}` : ""}. Tap to review and book.`, `/request/${lead.id}`, "offers", "customer")
+    sendPush(lead.customer_email, `${moverName} accepted your moving request`, `They sent you a pricing offer${t ? ` of ${usd(t)}` : ""}. Tap to review it.`, `/request/${lead.id}`, "offers", "customer")
     await notifyPref(lead.customer_email, "customer", "offers", `${moverName} can take your move`,
       `${moverName} answered your PackRocket request for ${lead.move_date}.\n\n` +
       `Price: ${pricing === "hourly" ? `${usd(r)} an hour, about ${h} hours (about ${usd(t)})` : `${usd(t)} fixed`}\n` +
       (update.offer_window ? `Arrival: ${update.offer_window}\n` : "") +
-      `\nOpen the PackRocket app to book them.\n\n– The PackRocket Team`)
+      `\nOpen the PackRocket app to connect with them.\n\n– The PackRocket Team`)
     return res.json({ ok: true, status: "offered" })
   } catch (err) {
     console.error("/api/leads/:id/offer error:", err)
@@ -1810,19 +1819,43 @@ app.post("/api/leads/:id/decline", async (req, res) => {
    3. Only once Stripe says the payment is paid is the move booked, once, and both sides told.
    Turning the fee off (BOOKING_FEE_REQUIRED=false) books without payment, for testing only. */
 const FEE_CENTS = 149
+// Paying the $1.49 fee connects the customer and the mover: it opens messaging and calling between
+// them. It doesn't book the move or hold a date. Hiring the mover is a separate, free step (/hire).
+const isConnected = (l) => !!l && (!!l.connected_at || ["booked", "completed"].includes(l.status))
 const feeRequired = () => process.env.BOOKING_FEE_REQUIRED !== "false"
 const API_BASE = () => process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"
 
-async function finalizeBooking(leadId, session) {
-  if (!leadId) return { booked: false }
+async function finalizeConnect(leadId, session) {
+  if (!leadId) return { connected: false }
   const paid = !session || (session.payment_status === "paid" && session.metadata?.lead_id === leadId && Number(session.amount_total) >= FEE_CENTS)
-  if (!paid) return { booked: false }
+  if (!paid) return { connected: false }
   const now = new Date().toISOString()
-  // Only an offered request becomes booked, so a second webhook or a second confirm does nothing.
+  // Only once: a second webhook or a second confirm finds connected_at already set and does nothing.
   const { data: rows, error } = await supabase.from("leads")
-    .update({ status: "booked", booked_at: now, decided_at: now, booking_fee_cents: session ? Number(session.amount_total) : 0, booking_payment_id: session ? String(session.payment_intent || session.id) : null })
+    .update({ connected_at: now, booking_fee_cents: session ? Number(session.amount_total) : 0, booking_payment_id: session ? String(session.payment_intent || session.id) : null })
+    .eq("id", leadId).is("connected_at", null).in("status", ["sent", "offered"]).select("id")
+  if (error) { console.error("Connect update failed:", error.message); return { connected: false } }
+  if (!rows?.length) {
+    const { data: l } = await supabase.from("leads").select("status, connected_at").eq("id", leadId).maybeSingle()
+    return { connected: isConnected(l), already: true }
+  }
+  const ctx = await loadLeadWithContacts(leadId)
+  if (ctx) {
+    const { lead, moverEmail, moverName } = ctx, first = String(lead.customer_name || "Your customer").split(" ")[0]
+    await notifyInApp(lead.customer_email, "connected", `You're connected with ${moverName}`, "Message or call them in PackRocket.", `/request/${lead.id}`, "customer")
+    await notifyInApp(moverEmail, "connected", `${first} connected with you`, "You can message and call them now.", `/job/${lead.id}`, "mover")
+    await notifyPref(moverEmail, "mover", "bookings", `${first} connected with you on PackRocket`, `${first} connected with you about their move on ${prettyMoveDate(lead.move_date)}. You can message and call them in the PackRocket app now.\n\nThey haven't hired you yet. If they do, you'll get another message.\n\n– PackRocket`)
+  }
+  return { connected: true }
+}
+
+// Hiring: the customer accepts the mover's offer. Free, and only after they're connected.
+async function finalizeHire(leadId) {
+  const now = new Date().toISOString()
+  const { data: rows, error } = await supabase.from("leads")
+    .update({ status: "booked", booked_at: now, decided_at: now })
     .eq("id", leadId).eq("status", "offered").select("id")
-  if (error) { console.error("Booking update failed:", error.message); return { booked: false } }
+  if (error) { console.error("Hire update failed:", error.message); return { booked: false } }
   if (!rows?.length) {
     const { data: l } = await supabase.from("leads").select("status").eq("id", leadId).maybeSingle()
     return { booked: l?.status === "booked", already: true }
@@ -1830,11 +1863,11 @@ async function finalizeBooking(leadId, session) {
   const ctx = await loadLeadWithContacts(leadId)
   if (ctx) {
     const { lead, moverEmail, moverName } = ctx, first = String(lead.customer_name || "Your customer").split(" ")[0], when = prettyMoveDate(lead.move_date)
-    try { await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I booked you for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }]) } catch {}
-    await notifyInApp(lead.customer_email, "booked", "Your move is officially booked!", `${moverName} is booked for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.`, `/request/${lead.id}`, "customer")
-    await notifyInApp(moverEmail, "booked", `${first} accepted your offer`, `Your move on ${when} is confirmed. The booking fee is paid.`, `/job/${lead.id}`, "mover")
-    await notify(lead.customer_email, "Your move is officially booked!", `${moverName} is booked for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}${lead.offer_total ? ` at ${usd(lead.offer_total)}` : ""}.\n\nMessage them in the PackRocket app.\n\n– PackRocket`)
-    await notify(moverEmail, `Booked: ${first} on ${when}`, `${first} accepted your offer for ${when}${lead.offer_total ? ` at ${usd(lead.offer_total)}` : ""}. The booking fee is paid.\n\nTheir phone number is in the PackRocket app now.\n\n– PackRocket`)
+    try { await supabase.from("lead_messages").insert([{ lead_id: lead.id, sender_type: "customer", body: `I'd like to hire you for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.` }]) } catch {}
+    await notifyInApp(lead.customer_email, "booked", `You hired ${moverName}`, `For ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}. You'll pay them directly.`, `/request/${lead.id}`, "customer")
+    await notifyInApp(moverEmail, "booked", `${first} hired you`, `For ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}.`, `/job/${lead.id}`, "mover")
+    await notify(lead.customer_email, `You hired ${moverName}`, `You hired ${moverName} for ${when}${lead.offer_window ? `, ${lead.offer_window}` : ""}${lead.offer_total ? ` at their price of ${usd(lead.offer_total)}` : ""}. You'll pay them directly.\n\nMessage them in the PackRocket app.\n\n– PackRocket`)
+    await notify(moverEmail, `Hired: ${first} on ${when}`, `${first} accepted your offer for ${when}${lead.offer_total ? ` at ${usd(lead.offer_total)}` : ""}.\n\nIt's on your calendar in the PackRocket app.\n\n– PackRocket`)
   }
   return { booked: true }
 }
@@ -1845,30 +1878,25 @@ app.post("/api/leads/:id/checkout", async (req, res) => {
     const ctx = await leadForActor(req, res, "customer")
     if (!ctx) return
     const { lead, moverName } = ctx
-    if (lead.status === "booked") return res.json({ ok: true, booked: true })
-    if (lead.status !== "offered") return res.status(409).json({ ok: false, error: "There's no offer to book yet." })
-    // Don't take a fee for a day the mover's crews have filled since the offer.
-    if (lead.move_date) {
-      const c = await closedDays(lead.mover_id, lead.move_date, lead.move_date)
-      if (c.full.includes(lead.move_date)) return res.status(409).json({ ok: false, code: "DATE_FULL", error: `${moverName} is fully booked that day now. Message them or pick another date.` })
-    }
-    if (!feeRequired()) { await finalizeBooking(lead.id, null); return res.json({ ok: true, booked: true }) }
+    if (isConnected(lead)) return res.json({ ok: true, connected: true })
+    if (lead.status !== "offered") return res.status(409).json({ ok: false, error: `Wait for ${moverName}'s price first.` })
+    if (!feeRequired()) { await finalizeConnect(lead.id, null); return res.json({ ok: true, connected: true }) }
     const { data: row } = await supabase.from("leads").select("booking_checkout_id").eq("id", lead.id).maybeSingle()
     if (row?.booking_checkout_id) {
       const old = await stripe.checkout.sessions.retrieve(row.booking_checkout_id).catch(() => null)
-      if (old?.payment_status === "paid") { const r = await finalizeBooking(lead.id, old); return res.json({ ok: true, booked: r.booked }) }
+      if (old?.payment_status === "paid") { const r = await finalizeConnect(lead.id, old); return res.json({ ok: true, connected: r.connected }) }
       if (old?.status === "open" && old.url) return res.json({ ok: true, url: old.url })
     }
     const session = await stripe.checkout.sessions.create({
       mode: "payment",
-      line_items: [{ quantity: 1, price_data: { currency: "usd", unit_amount: FEE_CENTS, product_data: { name: "PackRocket booking fee", description: `Books ${moverName} for ${prettyMoveDate(lead.move_date)}` } } }],
+      line_items: [{ quantity: 1, price_data: { currency: "usd", unit_amount: FEE_CENTS, product_data: { name: "PackRocket service fee", description: `Opens chat and calling with ${moverName}` } } }],
       customer_email: lead.customer_email || undefined,
       metadata: { kind: "booking_fee", lead_id: lead.id },
       payment_intent_data: { metadata: { kind: "booking_fee", lead_id: lead.id } },
-      success_url: `${API_BASE()}/open/booked/${lead.id}`,
+      success_url: `${API_BASE()}/open/request/${lead.id}`,
       cancel_url: `${API_BASE()}/open/request/${lead.id}`,
       expires_at: Math.floor(Date.now() / 1000) + 31 * 60,
-    }, { idempotencyKey: `booking-fee-${lead.id}-${Math.floor(Date.now() / (31 * 60 * 1000))}` })
+    }, { idempotencyKey: `connect-fee-${lead.id}-${Math.floor(Date.now() / (31 * 60 * 1000))}` })
     await supabase.from("leads").update({ booking_checkout_id: session.id }).eq("id", lead.id)
     return res.json({ ok: true, url: session.url })
   } catch (err) {
@@ -1882,27 +1910,49 @@ app.post("/api/leads/:id/confirm-payment", async (req, res) => {
   try {
     const ctx = await leadForActor(req, res, "customer")
     if (!ctx) return
-    const { data: row } = await supabase.from("leads").select("status, booking_checkout_id").eq("id", ctx.lead.id).maybeSingle()
-    if (row?.status === "booked") return res.json({ ok: true, booked: true })
-    if (!row?.booking_checkout_id) return res.json({ ok: true, booked: false })
+    if (isConnected(ctx.lead)) return res.json({ ok: true, connected: true, booked: ctx.lead.status === "booked" })
+    const { data: row } = await supabase.from("leads").select("booking_checkout_id").eq("id", ctx.lead.id).maybeSingle()
+    if (!row?.booking_checkout_id) return res.json({ ok: true, connected: false, booked: false })
     const session = await stripe.checkout.sessions.retrieve(row.booking_checkout_id)
-    const r = await finalizeBooking(ctx.lead.id, session)
-    return res.json({ ok: true, booked: r.booked, paid: session.payment_status === "paid" })
+    const r = await finalizeConnect(ctx.lead.id, session)
+    return res.json({ ok: true, connected: r.connected, booked: false, paid: session.payment_status === "paid" })
   } catch (err) {
     console.error("/api/leads/:id/confirm-payment error:", err?.message)
-    return res.status(500).json({ ok: false, error: "We couldn't check your payment. If you paid, your booking will show up in a minute." })
+    return res.status(500).json({ ok: false, error: "We couldn't check your payment. If you paid, you'll be connected in a minute." })
   }
 })
 
-// The old one-tap booking. With the fee on (the default), booking goes through the payment page.
+// Hire the mover: accept their offer. Free, and only once the customer is connected with them.
+app.post("/api/leads/:id/hire", async (req, res) => {
+  try {
+    const ctx = await leadForActor(req, res, "customer")
+    if (!ctx) return
+    const { lead, moverName } = ctx
+    if (lead.status === "booked") return res.json({ ok: true, status: "booked" })
+    if (lead.status !== "offered") return res.status(409).json({ ok: false, error: `There's no offer from ${moverName} to accept.` })
+    if (feeRequired() && !isConnected(lead)) return res.status(402).json({ ok: false, code: "NOT_CONNECTED", error: `Connect with ${moverName} first.` })
+    // Don't accept a day the mover's crews have filled since the offer.
+    if (lead.move_date) {
+      const c = await closedDays(lead.mover_id, lead.move_date, lead.move_date)
+      if (c.full.includes(lead.move_date)) return res.status(409).json({ ok: false, code: "DATE_FULL", error: `${moverName} is fully booked that day now. Message them to pick another date.` })
+    }
+    const r = await finalizeHire(lead.id)
+    return res.json({ ok: true, status: r.booked ? "booked" : lead.status })
+  } catch (err) {
+    console.error("/api/leads/:id/hire error:", err)
+    return res.status(500).json({ ok: false, error: "Server error" })
+  }
+})
+
+// The old one-tap booking, kept for older app versions: it now hires, so it needs a connection too.
 app.post("/api/leads/:id/book", async (req, res) => {
   try {
     const ctx = await leadForActor(req, res, "customer")
     if (!ctx) return
     if (ctx.lead.status === "booked") return res.json({ ok: true, status: "booked" })
-    if (ctx.lead.status !== "offered") return res.status(409).json({ ok: false, error: "There's no offer to book yet." })
-    if (feeRequired()) return res.status(402).json({ ok: false, code: "PAYMENT_REQUIRED", error: "Pay the booking fee to book." })
-    const r = await finalizeBooking(ctx.lead.id, null)
+    if (ctx.lead.status !== "offered") return res.status(409).json({ ok: false, error: "There's no offer to accept yet." })
+    if (feeRequired() && !isConnected(ctx.lead)) return res.status(402).json({ ok: false, code: "NOT_CONNECTED", error: "Connect with the mover first." })
+    const r = await finalizeHire(ctx.lead.id)
     return res.json({ ok: true, status: r.booked ? "booked" : ctx.lead.status })
   } catch (err) {
     console.error("/api/leads/:id/book error:", err)
@@ -3851,7 +3901,7 @@ app.delete("/api/customer/saved-movers", async (req, res) => {
 async function fetchCustomerLeads(email) {
   const { data: leadsRows, error } = await supabase
     .from("leads")
-    .select("id, mover_id, move_date, pickup_address, dropoff_address, home_size, notes, preferred_time, sent_status, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at")
+    .select("id, mover_id, move_date, pickup_address, dropoff_address, home_size, notes, preferred_time, sent_status, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at, connected_at")
     .ilike("customer_email", email)
     .order("created_at", { ascending: false })
     .limit(100)
@@ -3906,8 +3956,9 @@ async function fetchCustomerLeads(email) {
       moverLogo: mover?.logo_url || "",
       moverPhoto: listing?.hero_photo_url || "",
       moverVerified: !!listing?.verified,
-      // The phone number is only shared once the move is booked.
-      moverPhone: l.status === "booked" ? (mover?.phone_e164 || "") : "",
+      // The phone number is shared once the customer connects.
+      moverPhone: isConnected(l) ? (mover?.phone_e164 || "") : "",
+      connected: isConnected(l),
       listingId: listing?.id || null,
       truckColor: listing?.truck_color || "",
       truckFont: listing?.truck_font || "",
@@ -4561,7 +4612,7 @@ app.post("/api/push/unregister", async (req, res) => {
   } catch (err) { console.error("/api/push/unregister error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
 
-const KIND_PREF = { new_request: "requests", booked: "bookings", move_reminder: "reminders", mover_approved: "approval", mover_verified: "approval", cancelled: "cancellations", offer: "offers" }
+const KIND_PREF = { new_request: "requests", booked: "bookings", connected: "bookings", move_reminder: "reminders", mover_approved: "approval", mover_verified: "approval", cancelled: "cancellations", offer: "offers" }
 async function notifyInApp(email, kind, title, body, url, role) {
   sendPush(email, title, body, url, KIND_PREF[kind], role)
   try { await supabase.from("notifications").insert([{ user_email: normalizeEmail(email), kind, title, body }]) }
