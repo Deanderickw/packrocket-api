@@ -83,6 +83,11 @@ function fileFolder(email) {
   return "a-" + require("crypto").createHmac("sha256", key).update(normalizeEmail(email)).digest("hex").slice(0, 24)
 }
 
+// Email lookups use ilike so old rows with capital letters still match. In ilike, _ and % are
+// wildcards (and PostgREST reads * as %), so "jo_n@x.com" would also match "john@x.com".
+// Escape them so a lookup only ever matches that one address.
+function likeExact(v) { return String(v ?? "").replace(/[\\%_*]/g, (c) => "\\" + c) }
+
 function normalizeEmail(email) {
   if (!email) return ""
   return String(email).trim().toLowerCase()
@@ -330,7 +335,7 @@ async function upsertSupabaseMoverFromProfile(profileRow) {
     const { data: existing } = await supabase
       .from("movers")
       .select("id")
-      .ilike("email", email)
+      .ilike("email", likeExact(email))
       .maybeSingle()
 
     if (existing?.id) {
@@ -889,7 +894,7 @@ app.post("/api/leads", async (req, res) => {
         const { data: profileByEmail } = await supabase
           .from("profiles")
           .select("id, plan")
-          .ilike("email", moverRow.email)
+          .ilike("email", likeExact(moverRow.email))
           .maybeSingle()
 
         if (profileByEmail) {
@@ -920,7 +925,7 @@ app.post("/api/leads", async (req, res) => {
     // The same request sent twice in a row (a double tap, a retry after a slow network) is one request.
     const since = new Date(Date.now() - 10 * 60 * 1000).toISOString()
     const { data: dupe } = customerEmail ? await supabase.from("leads").select("id")
-      .eq("mover_id", supabaseMoverId).ilike("customer_email", customerEmail).eq("move_date", moveDate).gte("created_at", since)
+      .eq("mover_id", supabaseMoverId).ilike("customer_email", likeExact(customerEmail)).eq("move_date", moveDate).gte("created_at", since)
       .order("created_at", { ascending: false }).limit(1).maybeSingle() : { data: null }
     if (dupe?.id) return res.json({ ok: true, leadId: dupe.id, duplicate: true })
 
@@ -1016,7 +1021,7 @@ app.post("/api/leads/:id/seen", async (req, res) => {
   try {
     const user = await signedInUser(req)
     if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
-    const { data: prof } = await supabase.from("profiles").select("id").ilike("email", user.email).maybeSingle()
+    const { data: prof } = await supabase.from("profiles").select("id").ilike("email", likeExact(user.email)).maybeSingle()
     if (!prof?.id) return res.status(403).json({ ok: false, error: "That request belongs to another mover." })
     await supabase.from("leads").update({ mover_seen_at: new Date().toISOString() }).eq("id", req.params.id).eq("mover_id", prof.id).is("mover_seen_at", null)
     return res.json({ ok: true })
@@ -1028,7 +1033,7 @@ app.get("/api/mover/unread", async (req, res) => {
   try {
     const user = await signedInUser(req)
     if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
-    const { data: prof } = await supabase.from("profiles").select("id").ilike("email", user.email).maybeSingle()
+    const { data: prof } = await supabase.from("profiles").select("id").ilike("email", likeExact(user.email)).maybeSingle()
     if (!prof?.id) return res.json({ ok: true, requests: 0, messages: 0 })
     const { count } = await supabase.from("leads").select("id", { count: "exact", head: true }).eq("mover_id", prof.id).is("mover_seen_at", null).eq("status", "sent")
     return res.json({ ok: true, requests: count || 0, messages: await unreadMessages("mover_id", prof.id, "customer") })
@@ -1038,7 +1043,7 @@ app.get("/api/mover/unread", async (req, res) => {
 // Unread messages from the other side, across this account's own requests only.
 async function unreadMessages(col, value, from) {
   const q = supabase.from("leads").select("id")
-  const { data: leads } = await (col === "customer_email" ? q.ilike(col, value) : q.eq(col, value)).limit(500)
+  const { data: leads } = await (col === "customer_email" ? q.ilike(col, likeExact(value)) : q.eq(col, value)).limit(500)
   const ids = (leads || []).map((l) => l.id)
   if (!ids.length) return 0
   await supabase.from("lead_messages").update({ delivered_at: new Date().toISOString() }).in("lead_id", ids).eq("sender_type", from).is("delivered_at", null)
@@ -1129,7 +1134,7 @@ app.post("/api/leads/confirm-email", async (req, res) => {
           const { data: moverListingByEmail } = await supabase
             .from("movers")
             .select("response_time")
-            .ilike("email", moverProfileForEmail.email)
+            .ilike("email", likeExact(moverProfileForEmail.email))
             .maybeSingle()
           if (moverListingByEmail?.response_time) {
             responseTimeRaw = moverListingByEmail.response_time
@@ -1282,16 +1287,17 @@ app.post("/api/message", async (req, res) => {
       return res.status(400).json({ ok: false, error: "Missing required fields" })
     }
 
-    let moverEmail = providedEmail || ""
-
-    if (!moverEmail && moverId) {
-      // Try movers table
+    // The recipient always comes from our own records, never from the request: otherwise anyone
+    // signed in could send email from leads@packrocket.co to any address they chose.
+    void providedEmail
+    let moverEmail = ""
+    if (moverId) {
       const { data: moverRow } = await supabase
         .from("movers")
-        .select("email")
-        .eq("id", moverId)
+        .select("email, listed")
+        .eq("id", String(moverId))
         .maybeSingle()
-      moverEmail = moverRow?.email || ""
+      moverEmail = moverRow?.listed ? moverRow.email || "" : ""
     }
 
     if (!moverEmail) {
@@ -1304,7 +1310,7 @@ app.post("/api/message", async (req, res) => {
     const { data: moverProfile } = await supabase
       .from("profiles")
       .select("id, plan")
-      .ilike("email", moverEmail)
+      .ilike("email", likeExact(moverEmail))
       .maybeSingle()
     if (moverProfile) {
       messageMoverPlan = moverProfile.plan || "Free"
@@ -1999,7 +2005,7 @@ app.post("/api/mover/delete-account", async (req, res) => {
     if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
     const { data: profile } = await supabase.from("profiles").select("id").eq("email", email).maybeSingle()
     if (!profile?.id) return res.status(404).json({ ok: false, error: "Account not found" })
-    await supabase.from("movers").delete().ilike("email", email)
+    await supabase.from("movers").delete().ilike("email", likeExact(email))
     const { error } = await supabase.auth.admin.deleteUser(profile.id)
     if (error) return res.status(500).json({ ok: false, error: "Couldn't delete the account. Email support@packrocket.co." })
     return res.json({ ok: true })
@@ -2037,9 +2043,9 @@ app.post("/api/leads/:id/review", async (req, res) => {
     const rating = Math.round(Number(req.body?.rating))
     if (!(rating >= 1 && rating <= 5)) return res.status(400).json({ ok: false, error: "Pick 1 to 5 stars." })
     const comment = String(req.body?.comment || "").replace(/[\u0000-\u0008\u000b-\u001f]/g, "").trim().slice(0, 1000)
-    const { data: listing } = await supabase.from("movers").select("id").ilike("email", normalizeEmail(moverEmail || "")).maybeSingle()
+    const { data: listing } = await supabase.from("movers").select("id").ilike("email", likeExact(normalizeEmail(moverEmail || ""))).maybeSingle()
     if (!listing?.id) return res.status(404).json({ ok: false, error: "This mover's profile is no longer on PackRocket." })
-    const { data: customer } = await supabase.from("customers").select("id, full_name").ilike("email", normalizeEmail(lead.customer_email)).maybeSingle()
+    const { data: customer } = await supabase.from("customers").select("id, full_name").ilike("email", likeExact(normalizeEmail(lead.customer_email))).maybeSingle()
     const { data: existing } = await supabase.from("reviews").select("id").eq("lead_id", lead.id).maybeSingle()
     const row = { rating, comment }
     const { data: saved, error } = existing
@@ -2063,7 +2069,7 @@ app.post("/api/reviews/:id/reply", async (req, res) => {
     if (!email) return res.status(400).json({ ok: false, error: "Missing email" })
     const { data: review } = await supabase.from("reviews").select("id, mover_id").eq("id", req.params.id).maybeSingle()
     if (!review) return res.status(404).json({ ok: false, error: "Review not found" })
-    const { data: listing } = await supabase.from("movers").select("id").ilike("email", email).maybeSingle()
+    const { data: listing } = await supabase.from("movers").select("id").ilike("email", likeExact(email)).maybeSingle()
     if (!listing || String(listing.id) !== String(review.mover_id)) return res.status(403).json({ ok: false, error: "You can only reply to reviews of your own business." })
     const { data: saved, error } = await supabase.from("reviews").update({ mover_reply: reply || null, mover_replied_at: reply ? new Date().toISOString() : null }).eq("id", review.id).select("*").single()
     if (error) return res.status(500).json({ ok: false, error: "We couldn't save your reply. Try again." })
@@ -2367,7 +2373,7 @@ app.post("/api/upload-logo", upload.single("file"), realImage, matchSignedInEmai
     }
 
     await supabase.from("profiles").update({ logo_url: publicUrl, updated_at: new Date().toISOString() }).eq("email", email)
-    await supabase.from("movers").update({ logo_url: publicUrl }).ilike("email", email)
+    await supabase.from("movers").update({ logo_url: publicUrl }).ilike("email", likeExact(email))
     return res.json({ ok: true, url: publicUrl })
   } catch (err) {
     console.error("/api/upload-logo error:", err)
@@ -2406,7 +2412,7 @@ app.post("/api/upload-hero", upload.single("file"), realImage, matchSignedInEmai
       return res.status(500).json({ ok: false, error: "Could not get public URL" })
     }
 
-    await supabase.from("movers").update({ hero_photo_url: publicUrl }).ilike("email", email)
+    await supabase.from("movers").update({ hero_photo_url: publicUrl }).ilike("email", likeExact(email))
 
     return res.json({ ok: true, url: publicUrl })
   } catch (err) {
@@ -2485,7 +2491,7 @@ app.post("/api/upload-gallery-photo", upload.single("file"), realImage, matchSig
     const { data: existing, error: fetchErr } = await supabase
       .from("movers")
       .select("gallery_urls")
-      .ilike("email", email)
+      .ilike("email", likeExact(email))
       .maybeSingle()
 
     if (fetchErr) {
@@ -2529,7 +2535,7 @@ app.post("/api/upload-gallery-photo", upload.single("file"), realImage, matchSig
     const { error: updateError } = await supabase
       .from("movers")
       .update({ gallery_urls: JSON.stringify(updatedUrls) })
-      .ilike("email", email)
+      .ilike("email", likeExact(email))
 
     if (updateError) {
       console.error("upload-gallery-photo update error:", updateError)
@@ -2557,7 +2563,7 @@ app.post("/api/delete-gallery-photo", async (req, res) => {
     const { data: existing, error: fetchErr } = await supabase
       .from("movers")
       .select("gallery_urls")
-      .ilike("email", email)
+      .ilike("email", likeExact(email))
       .maybeSingle()
 
     if (fetchErr) {
@@ -2573,7 +2579,7 @@ app.post("/api/delete-gallery-photo", async (req, res) => {
     const { error: updateError } = await supabase
       .from("movers")
       .update({ gallery_urls: JSON.stringify(updatedUrls) })
-      .ilike("email", email)
+      .ilike("email", likeExact(email))
 
     if (updateError) {
       console.error("delete-gallery-photo update error:", updateError)
@@ -2801,7 +2807,7 @@ app.get("/api/movers/by-email", async (req, res) => {
     const { data: mover, error } = await supabase
       .from("movers")
       .select("*")
-      .ilike("email", email)
+      .ilike("email", likeExact(email))
       .maybeSingle()
 
     if (error || !mover) return res.status(404).json({ ok: false, error: "Not found" })
@@ -2844,7 +2850,7 @@ app.get("/api/movers/:id/availability", async (req, res) => {
         const { data: profileByEmail } = await supabase
           .from("profiles")
           .select("id, plan")
-          .ilike("email", moverRow.email)
+          .ilike("email", likeExact(moverRow.email))
           .maybeSingle()
         if (profileByEmail) {
           supabaseMoverId = profileByEmail.id
@@ -2984,7 +2990,7 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
     if (insurance_status !== undefined) {
       const v = insurance_status || null
       if (v && !["insured", "on_request", "none"].includes(v)) return res.status(400).json({ ok: false, error: "insurance_status must be insured, on_request or none" })
-      const { data: before } = await supabase.from("movers").select("insurance_status").ilike("email", normalizeEmail(email)).maybeSingle()
+      const { data: before } = await supabase.from("movers").select("insurance_status").ilike("email", likeExact(normalizeEmail(email))).maybeSingle()
       insuranceNowInsured = v === "insured" && before?.insurance_status !== "insured"
       updates.insurance_status = v
       updates.insurance_updated_at = new Date().toISOString()
@@ -2993,13 +2999,13 @@ if (business_hours !== undefined && business_hours !== "") updates.business_hour
     const { error } = await supabase
       .from("movers")
       .update(updates)
-      .ilike("email", normalizeEmail(email))
+      .ilike("email", likeExact(normalizeEmail(email)))
 
     if (error) {
       console.error("update-listing error:", error?.message)
       return res.status(500).json({ ok: false, error: "Couldn't save your profile. Please try again." })
     }
-    if (newName) await supabase.from("profiles").update({ business_name: newName }).ilike("email", normalizeEmail(email))
+    if (newName) await supabase.from("profiles").update({ business_name: newName }).ilike("email", likeExact(normalizeEmail(email)))
 
     // A mover just said they're insured. PackRocket doesn't verify this,
     // but the team gets a heads-up so they can take a look.
@@ -3323,7 +3329,7 @@ app.get("/api/stripe/manage-billing", async (req, res) => {
     const { data: profile, error } = await supabase
       .from("profiles")
       .select("id, stripe_customer_id, plan")
-      .ilike("email", email)
+      .ilike("email", likeExact(email))
       .single()
 
     if (error || !profile) return res.status(404).json({ ok: false, error: "Profile not found" })
@@ -3373,7 +3379,7 @@ app.post("/api/stripe/cancel-subscription", async (req, res) => {
     const { data: profile } = await supabase
       .from("profiles")
       .select("id, stripe_subscription_id, stripe_customer_id")
-      .ilike("email", normalizeEmail(email))
+      .ilike("email", likeExact(normalizeEmail(email)))
       .single()
 
     if (!profile?.stripe_subscription_id) {
@@ -3445,7 +3451,7 @@ app.post("/api/update-email", async (req, res) => {
       return res.status(500).json({ ok: false, error: "Failed to update email" })
     }
     await supabase.from("profiles").update({ email: normalizedNew }).eq("id", profile.id)
-    await supabase.from("movers").update({ email: normalizedNew }).ilike("email", normalizeEmail(email))
+    await supabase.from("movers").update({ email: normalizedNew }).ilike("email", likeExact(normalizeEmail(email)))
     return res.json({ ok: true })
   } catch (err) {
     console.error("/api/update-email error:", err)
@@ -3902,7 +3908,7 @@ async function fetchCustomerLeads(email) {
   const { data: leadsRows, error } = await supabase
     .from("leads")
     .select("id, mover_id, move_date, pickup_address, dropoff_address, home_size, notes, preferred_time, sent_status, sent_at, created_at, status, items, offer_pricing, offer_total, offer_rate, offer_hours, offer_window, offer_message, offered_at, booked_at, connected_at")
-    .ilike("customer_email", email)
+    .ilike("customer_email", likeExact(email))
     .order("created_at", { ascending: false })
     .limit(100)
 
@@ -4316,7 +4322,7 @@ app.get("/api/places", (req, res) => {
 async function ownMover(req) {
   const email = await signedInEmail(req)
   if (!email) return { status: 401, body: { ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." } }
-  const { data: m } = await supabase.from("movers").select("id, email, lat, lng, service_radius_miles, service_areas, moves_local, moves_long_distance, moves_interstate").ilike("email", email).maybeSingle()
+  const { data: m } = await supabase.from("movers").select("id, email, lat, lng, service_radius_miles, service_areas, moves_local, moves_long_distance, moves_interstate").ilike("email", likeExact(email)).maybeSingle()
   if (!m) return { status: 404, body: { ok: false, code: "NO_MOVER_PROFILE", error: "We couldn't find your mover profile. Finish setting it up first." } }
   return { m }
 }
@@ -4498,7 +4504,9 @@ app.put("/api/mover/service-areas", async (req, res) => {
    ------------------------------------------------------------------ */
 const crypto = require("crypto")
 const ADMIN_TO = () => process.env.ADMIN_EMAIL || "support@packrocket.co"
-const approvalSig = (id) => crypto.createHmac("sha256", process.env.CRON_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "packrocket").update("approve:" + id).digest("hex").slice(0, 32)
+// No guessable fallback: with neither secret set, links are signed with a random key and stop working.
+const APPROVAL_KEY = process.env.CRON_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || crypto.randomBytes(32)
+const approvalSig = (id) => crypto.createHmac("sha256", APPROVAL_KEY).update("approve:" + id).digest("hex").slice(0, 32)
 
 // Emails PackRocket a new mover to look over. The links open a page with Approve and Don't approve
 // buttons; nothing changes until a button is pressed, so email link scanners can't approve anyone.
@@ -4507,9 +4515,9 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const reviewLink = (id) => `${process.env.API_PUBLIC_URL || "https://packrocket-api.onrender.com"}/api/admin/mover-review?id=${id}&sig=${approvalSig(id + ":review")}`
 async function notifyMoverReview({ email, businessName, phoneE164, zipCode }) {
   try {
-    const { data: mover } = await supabase.from("movers").select("id, name, city, state, zip, created_at, insurance_status").ilike("email", email).maybeSingle()
+    const { data: mover } = await supabase.from("movers").select("id, name, city, state, zip, created_at, insurance_status").ilike("email", likeExact(email)).maybeSingle()
     if (!mover?.id) return
-    const { data: prof } = await supabase.from("profiles").select("full_name, created_at").ilike("email", email).maybeSingle()
+    const { data: prof } = await supabase.from("profiles").select("full_name, created_at").ilike("email", likeExact(email)).maybeSingle()
     const when = new Date(prof?.created_at || mover.created_at || Date.now()).toLocaleString("en-US", { timeZone: "America/Chicago", dateStyle: "medium", timeStyle: "short" })
     const rows = [
       ["Business", businessName || mover.name || "-"],
@@ -4578,7 +4586,7 @@ async function sendPush(email, title, body, url, kind, role) {
       if (!prefs.push[kind]) return
       if (kind === "messages" && !prefs.previews) body = "Open PackRocket to read it."
     }
-    const { data: rows } = await supabase.from("push_tokens").select("token").ilike("user_email", normalizeEmail(email))
+    const { data: rows } = await supabase.from("push_tokens").select("token").ilike("user_email", likeExact(normalizeEmail(email)))
     const tokens = (rows || []).map((r) => r.token).filter((t) => /^ExponentPushToken\[.+\]$|^ExpoPushToken\[.+\]$/.test(t))
     if (!tokens.length) return
     const r = await fetch("https://exp.host/--/api/v2/push/send", {
@@ -4607,7 +4615,7 @@ app.post("/api/push/unregister", async (req, res) => {
   try {
     const user = await signedInUser(req)
     const token = String(req.body?.token || "")
-    if (user && token) await supabase.from("push_tokens").delete().eq("token", token).ilike("user_email", user.email)
+    if (user && token) await supabase.from("push_tokens").delete().eq("token", token).ilike("user_email", likeExact(user.email))
     return res.json({ ok: true })
   } catch (err) { console.error("/api/push/unregister error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
@@ -4631,7 +4639,7 @@ async function accountFor(user) {
   const [{ data: customer }, { data: profile }, { data: mover }] = await Promise.all([
     supabase.from("customers").select("id, full_name").eq("email", user.email).maybeSingle(),
     supabase.from("profiles").select("id, full_name, business_name, approval_status").eq("email", user.email).maybeSingle(),
-    supabase.from("movers").select("id, listed").ilike("email", user.email).maybeSingle(),
+    supabase.from("movers").select("id, listed").ilike("email", likeExact(user.email)).maybeSingle(),
   ])
   return {
     ok: true,
@@ -4718,12 +4726,12 @@ app.post("/api/account/delete", async (req, res) => {
     }
     // Settings, saved addresses, list choices and phones go with the account. Booking records stay.
     await supabase.from("user_prefs").delete().eq("user_email", user.email)
-    await supabase.from("customer_addresses").delete().ilike("user_email", user.email)
+    await supabase.from("customer_addresses").delete().ilike("user_email", likeExact(user.email))
     await supabase.from("thread_state").delete().eq("user_email", user.email)
-    await supabase.from("push_tokens").delete().ilike("user_email", user.email)
+    await supabase.from("push_tokens").delete().ilike("user_email", likeExact(user.email))
     const { data: prof } = await supabase.from("profiles").select("id").eq("email", user.email).maybeSingle()
     if (prof?.id) await supabase.from("mover_unavailable").delete().eq("mover_profile_id", prof.id)
-    await supabase.from("movers").delete().ilike("email", user.email)
+    await supabase.from("movers").delete().ilike("email", likeExact(user.email))
     await supabase.from("profiles").delete().eq("email", user.email)
     const { error } = await supabase.auth.admin.deleteUser(user.id)
     if (error) return res.status(500).json({ ok: false, error: "Couldn't delete the account. Email support@packrocket.co." })
@@ -4762,6 +4770,8 @@ app.post("/api/admin/mover-review", express.urlencoded({ extended: false }), asy
     if (!sigOk(id, "review", sig) || !["approve", "reject", "verify"].includes(act)) return res.status(404).send("Not found")
     const { data: m } = await supabase.from("movers").select("id, name, email, listed").eq("id", id).maybeSingle()
     if (!m) return res.status(404).send("Not found")
+    // Audit trail of every approval decision, in the server logs.
+    console.log(`[admin] mover-review act=${act} mover=${m.id} at=${new Date().toISOString()} ip=${req.ip || "?"}`)
     if (act === "verify") {
       await supabase.from("movers").update({ verified: true }).eq("id", id)
       await notifyInApp(m.email, "mover_verified", "You're PackRocket verified", "Your profile now shows the PackRocket verified badge.", "/pro", "mover")
@@ -4769,7 +4779,7 @@ app.post("/api/admin/mover-review", express.urlencoded({ extended: false }), asy
     }
     const approve = act === "approve"
     await supabase.from("movers").update({ listed: approve }).eq("id", id)
-    await supabase.from("profiles").update({ approval_status: approve ? "approved" : "rejected" }).ilike("email", m.email)
+    await supabase.from("profiles").update({ approval_status: approve ? "approved" : "rejected" }).ilike("email", likeExact(m.email))
     if (approve && !m.listed) {
       const title = "You're approved!", body = "Your business is now listed on PackRocket. Customers can discover your services and send you moving requests."
       await notifyInApp(m.email, "mover_approved", title, body, "/pro", "mover")
@@ -4790,7 +4800,7 @@ app.get("/api/notifications", async (req, res) => {
   try {
     const user = await signedInUser(req)
     if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
-    const { data } = await supabase.from("notifications").select("id, kind, title, body, read_at, created_at").ilike("user_email", user.email).order("created_at", { ascending: false }).limit(30)
+    const { data } = await supabase.from("notifications").select("id, kind, title, body, read_at, created_at").ilike("user_email", likeExact(user.email)).order("created_at", { ascending: false }).limit(30)
     return res.json({ ok: true, notifications: data || [] })
   } catch (err) { console.error("/api/notifications error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
@@ -4799,7 +4809,7 @@ app.post("/api/notifications/read", async (req, res) => {
     const user = await signedInUser(req)
     if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
     const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).filter((x) => /^[0-9a-f-]{36}$/i.test(String(x))).slice(0, 50)
-    if (ids.length) await supabase.from("notifications").update({ read_at: new Date().toISOString() }).ilike("user_email", user.email).in("id", ids).is("read_at", null)
+    if (ids.length) await supabase.from("notifications").update({ read_at: new Date().toISOString() }).ilike("user_email", likeExact(user.email)).in("id", ids).is("read_at", null)
     return res.json({ ok: true })
   } catch (err) { console.error("/api/notifications/read error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
@@ -4852,7 +4862,7 @@ app.get("/api/threads", async (req, res) => {
     const me = await signedRole(req, res)
     if (!me) return
     const q = supabase.from("leads").select("id, mover_id, status, customer_name, move_date, created_at")
-    const { data: leads } = await (me.role === "mover" ? q.eq("mover_id", me.profileId) : q.ilike("customer_email", me.user.email)).limit(500)
+    const { data: leads } = await (me.role === "mover" ? q.eq("mover_id", me.profileId) : q.ilike("customer_email", likeExact(me.user.email))).limit(500)
     const ids = (leads || []).map((l) => l.id)
     if (!ids.length) return res.json({ ok: true, threads: [] })
     const [{ data: msgs }, { data: states }] = await Promise.all([
@@ -4935,7 +4945,7 @@ app.get("/api/account/profile", async (req, res) => {
     if (!me) return
     if (me.role === "mover") {
       const { data: p } = await supabase.from("profiles").select("full_name, phone_e164, business_name, approval_status").eq("id", me.profileId).maybeSingle()
-      const { data: m } = await supabase.from("movers").select("id, listed, verified").ilike("email", me.user.email).maybeSingle()
+      const { data: m } = await supabase.from("movers").select("id, listed, verified").ilike("email", likeExact(me.user.email)).maybeSingle()
       return res.json({ ok: true, email: me.user.email, name: p?.full_name || "", phone: p?.phone_e164 || "", business: p?.business_name || "", status: m?.listed ? "live" : p?.approval_status === "rejected" ? "not_approved" : "in_review", verified: !!m?.verified })
     }
     const { data: c } = await supabase.from("customers").select("full_name, phone").eq("email", me.user.email).maybeSingle()
@@ -4961,7 +4971,7 @@ app.put("/api/account/profile", async (req, res) => {
       const m = {}
       if (has("phone") && phone) m.phone = phone
       if (has("business")) m.name = business
-      if (Object.keys(m).length) await supabase.from("movers").update(m).ilike("email", me.user.email)
+      if (Object.keys(m).length) await supabase.from("movers").update(m).ilike("email", likeExact(me.user.email))
     } else {
       const c = { updated_at: new Date().toISOString() }
       if (has("name")) c.full_name = name
@@ -5011,7 +5021,7 @@ app.get("/api/addresses", async (req, res) => {
   try {
     const user = await signedInUser(req)
     if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
-    const { data } = await supabase.from("customer_addresses").select("id, label, address, created_at").ilike("user_email", user.email).order("created_at", { ascending: true })
+    const { data } = await supabase.from("customer_addresses").select("id, label, address, created_at").ilike("user_email", likeExact(user.email)).order("created_at", { ascending: true })
     return res.json({ ok: true, addresses: data || [] })
   } catch (err) { console.error("/api/addresses error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
@@ -5021,7 +5031,7 @@ app.post("/api/addresses", async (req, res) => {
     if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
     const address = String(req.body?.address || "").trim().slice(0, 200), label = String(req.body?.label || "").trim().slice(0, 40)
     if (address.length < 5) return res.status(400).json({ ok: false, error: "Type the full address." })
-    const { count } = await supabase.from("customer_addresses").select("id", { count: "exact", head: true }).ilike("user_email", user.email)
+    const { count } = await supabase.from("customer_addresses").select("id", { count: "exact", head: true }).ilike("user_email", likeExact(user.email))
     if ((count || 0) >= 20) return res.status(400).json({ ok: false, error: "You can save up to 20 addresses." })
     const { data, error } = await supabase.from("customer_addresses").insert([{ user_email: user.email, label, address }]).select("id, label, address, created_at").single()
     if (error) return res.status(500).json({ ok: false, error: "Couldn't save the address." })
@@ -5032,7 +5042,7 @@ app.delete("/api/addresses/:id", async (req, res) => {
   try {
     const user = await signedInUser(req)
     if (!user) return res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in again." })
-    await supabase.from("customer_addresses").delete().eq("id", String(req.params.id)).ilike("user_email", user.email)
+    await supabase.from("customer_addresses").delete().eq("id", String(req.params.id)).ilike("user_email", likeExact(user.email))
     return res.json({ ok: true })
   } catch (err) { console.error("/api/addresses DELETE error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
 })
@@ -5042,7 +5052,7 @@ app.delete("/api/addresses/:id", async (req, res) => {
    paid bookings that day as their crews can run. */
 async function closedDays(profileId, from, to) {
   const [{ data: m }, { data: off }, { data: booked }] = await Promise.all([
-    supabase.from("profiles").select("email").eq("id", profileId).maybeSingle().then(async (r) => r.data?.email ? supabase.from("movers").select("crew_capacity").ilike("email", r.data.email).maybeSingle() : { data: null }),
+    supabase.from("profiles").select("email").eq("id", profileId).maybeSingle().then(async (r) => r.data?.email ? supabase.from("movers").select("crew_capacity").ilike("email", likeExact(r.data.email)).maybeSingle() : { data: null }),
     supabase.from("mover_unavailable").select("day").eq("mover_profile_id", profileId).gte("day", from).lte("day", to),
     supabase.from("leads").select("move_date").eq("mover_id", profileId).eq("status", "booked").gte("move_date", from).lte("move_date", to),
   ])
@@ -5092,7 +5102,7 @@ app.put("/api/mover/capacity", async (req, res) => {
     if (!me) return
     const n = Math.round(Number(req.body?.capacity))
     if (!(n >= 1 && n <= 20)) return res.status(400).json({ ok: false, error: "Pick between 1 and 20 moves a day." })
-    const { error } = await supabase.from("movers").update({ crew_capacity: n }).ilike("email", me.user.email)
+    const { error } = await supabase.from("movers").update({ crew_capacity: n }).ilike("email", likeExact(me.user.email))
     if (error) return res.status(500).json({ ok: false, error: "Couldn't save. Please try again." })
     return res.json({ ok: true, capacity: n })
   } catch (err) { console.error("/api/mover/capacity error:", err); return res.status(500).json({ ok: false, error: "Server error" }) }
@@ -5116,7 +5126,7 @@ app.get("/api/mover/stats", async (req, res) => {
     const answered = inRange.filter((l) => l.offered_at || (l.status === "declined" && l.decided_at))
     const respMins = answered.map((l) => (new Date(l.offered_at || l.decided_at) - new Date(l.created_at)) / 60000).filter((x) => x >= 0)
     const completed = inRange.filter(done)
-    const { data: m } = await supabase.from("movers").select("id").ilike("email", me.user.email).maybeSingle()
+    const { data: m } = await supabase.from("movers").select("id").ilike("email", likeExact(me.user.email)).maybeSingle()
     const { data: revs } = m?.id ? await supabase.from("reviews").select("rating, created_at").eq("mover_id", m.id) : { data: [] }
     const revIn = (revs || []).filter((r) => { const d = String(r.created_at).slice(0, 10); return d >= from && d < to })
     // Completed moves per month for the last 6 months, by move day.
