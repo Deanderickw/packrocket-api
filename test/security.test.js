@@ -173,6 +173,20 @@ const ok = (name, cond, extra) => { cond ? pass++ : fail++; console.log((cond ? 
   r = await api(CA, 'POST', '/api/leads/not-a-real-id/hire', {}); ok('errors do not leak stack traces', !/at\s+\w+\s+\(|node_modules|server\.js/.test(JSON.stringify(r.j)), r)
   r = await api(CA, 'POST', '/api/leads', '{"bad json', {}); ok('broken JSON gets a plain error', r.s === 400 && !/SyntaxError|at JSON/.test(JSON.stringify(r.j)), r)
 
+  // 10. Email signups must prove they own the address
+  const codeFor = (email) => { const w = Math.floor(Date.now() / (15 * 60 * 1000)); const h = require('crypto').createHmac('sha256', 'k').update(`signup:${email}:${w}`).digest(); return String(h.readUInt32BE(0) % 1000000).padStart(6, '0') }
+  r = await api(null, 'POST', '/api/customer/signup', { fullName: 'Squatter', email: 'someone@victim.co', password: 'longpassword1' }); ok('customer signup without an email code is refused', r.s === 400 && r.j.code === 'EMAIL_CODE', r)
+  r = await api(null, 'POST', '/api/customer/signup', { fullName: 'Squatter', email: 'someone@victim.co', password: 'longpassword1', emailCode: '123456' }); ok('customer signup with a wrong code is refused', r.s === 400 && r.j.code === 'EMAIL_CODE', r)
+  r = await api(null, 'POST', '/api/signup', { fullName: 'Fake Co', businessName: 'Fake Co', email: 'owner@realmover.co', phoneE164: '+12515550177', zipCode: '36601', password: 'longpassword1', emailCode: codeFor('someone@victim.co') }); ok('a code for another email does not work', r.s === 400 && r.j.code === 'EMAIL_CODE', r)
+  sent.length = 0
+  r = await api(null, 'POST', '/api/signup/code', { email: 'new@person.co' }); ok('the code is emailed to that address', r.s === 200 && sent.some((m) => [].concat(m.to).includes('new@person.co') && m.subject.includes(codeFor('new@person.co'))), sent.map((m) => m.subject))
+  r = await api(null, 'POST', '/api/customer/signup', { fullName: 'New Person', email: 'new@person.co', password: 'longpassword1', emailCode: codeFor('new@person.co') }); ok('the right code gets past the check', r.j.code !== 'EMAIL_CODE', r)
+  let limited = false; for (let i = 0; i < 8; i++) { r = await api(null, 'POST', '/api/signup/code', { email: 'spam@target.co' }); if (r.s === 429) limited = true }
+  ok('sending codes to one address is rate limited', limited, r)
+
+  // 11. The old message route is retired
+  r = await api(CB, 'POST', '/api/message', { customerName: 'Bob', customerPhone: '+12515550123', moverId: 'mvA', message: 'hi' }); ok('the old message route is turned off', r.s === 410, r)
+
   console.log(`\n${pass} passed, ${fail} failed`)
   process.exit(0)
 })().catch((e) => { console.error(e); process.exit(1) })

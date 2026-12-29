@@ -618,7 +618,8 @@ const MIN = 60_000
 const LIMITS = [
   // [method, path test, max per window, window, by email too]
   ["POST", /^\/api\/(login|customer\/login|session\/social)$/, 10, 15 * MIN, true],
-  ["POST", /^\/api\/(signup|customer\/signup)$/, 5, 60 * MIN, false],
+  ["POST", /^\/api\/(signup|customer\/signup)$/, 8, 60 * MIN, true],
+  ["POST", /^\/api\/signup\/code$/, 5, 60 * MIN, true],
   ["POST", /^\/api\/(app\/)?forgot-password$/, 5, 60 * MIN, true],
   ["POST", /^\/api\/(app\/reset-password|reset-password|account\/password|update-password)$/, 10, 15 * MIN, true],
   ["POST", /^\/api\/leads$/, 15, 60 * MIN, false],
@@ -1270,6 +1271,9 @@ app.post("/api/leads/confirm-email", async (req, res) => {
 /* -------------------- Message a mover -------------------- */
 
 app.post("/api/message", async (req, res) => {
+  // Retired: messages now go through a request's chat, which opens after the customer connects.
+  // Set LEGACY_MESSAGE_ROUTE=on in Render only if the old website still needs it.
+  if (process.env.LEGACY_MESSAGE_ROUTE !== "on") return res.status(410).json({ ok: false, code: "GONE", error: "Send your request in the PackRocket app." })
   try {
     const {
       moverId,
@@ -3123,7 +3127,7 @@ app.post("/api/update-profile", async (req, res) => {
 
 /* ── Signup ── */
 
-app.post("/api/signup", async (req, res) => {
+app.post("/api/signup", requireSignupCode, async (req, res) => {
   try {
     const {
       fullName,
@@ -3571,7 +3575,44 @@ app.post("/api/session/social", async (req, res) => {
   }
 })
 
-app.post("/api/customer/signup", async (req, res) => {
+
+/* -------------------- Signup email code --------------------
+   Email signups must prove they own the address: we email a 6-digit code and signup needs it.
+   The code is an HMAC of the email and a 15-minute window, so nothing is stored; the current and
+   previous window both work (15 to 30 minutes). Apple and Google sign-ins are already verified. */
+const SIGNUP_CODE_KEY = process.env.SIGNUP_CODE_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || require("crypto").randomBytes(32)
+const SIGNUP_WINDOW = 15 * 60 * 1000
+function signupCode(email, w) {
+  const h = require("crypto").createHmac("sha256", SIGNUP_CODE_KEY).update(`signup:${normalizeEmail(email)}:${w}`).digest()
+  return String(h.readUInt32BE(0) % 1000000).padStart(6, "0")
+}
+function signupCodeOk(email, code) {
+  const c = String(code || "").replace(/\D/g, "")
+  if (c.length !== 6 || !email) return false
+  const w = Math.floor(Date.now() / SIGNUP_WINDOW)
+  return [w, w - 1].some((x) => require("crypto").timingSafeEqual(Buffer.from(signupCode(email, x)), Buffer.from(c)))
+}
+function requireSignupCode(req, res, next) {
+  if (process.env.SIGNUP_EMAIL_CODE === "off") return next()
+  const email = normalizeEmail(req.body?.email || "")
+  if (!signupCodeOk(email, req.body?.emailCode)) {
+    return res.status(400).json({ ok: false, code: "EMAIL_CODE", error: req.body?.emailCode ? "That code isn't right or has expired. Check your email or send a new code." : "Enter the 6-digit code we emailed you. If you don't see it, update the app." })
+  }
+  next()
+}
+app.post("/api/signup/code", async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body?.email || "")
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ ok: false, error: "Enter a valid email." })
+    const code = signupCode(email, Math.floor(Date.now() / SIGNUP_WINDOW))
+    await resend.emails.send({ from: "PackRocket <noreply@packrocket.co>", to: [email], subject: `Your PackRocket code: ${code}`,
+      text: `Hi,\n\nYour code to finish creating your PackRocket account is:\n\n${code}\n\nType it in the app. It works for 15 minutes.\n\nIf you didn't ask for this, you can ignore this email.\n\n– PackRocket`,
+      html: `<p>Hi,</p><p>Your code to finish creating your PackRocket account is:</p><p style="font-size:28px;font-weight:700;letter-spacing:4px">${code}</p><p>Type it in the app. It works for 15 minutes.</p><p>If you didn't ask for this, you can ignore this email.</p><p>– PackRocket</p>` })
+    return res.json({ ok: true })
+  } catch (err) { console.error("/api/signup/code error:", err?.message); return res.status(500).json({ ok: false, error: "We couldn't send the code. Please try again." }) }
+})
+
+app.post("/api/customer/signup", requireSignupCode, async (req, res) => {
   try {
     const { fullName, email, password } = req.body || {}
     if (!email || !password) {
