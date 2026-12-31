@@ -4902,7 +4902,7 @@ app.get("/api/threads", async (req, res) => {
   try {
     const me = await signedRole(req, res)
     if (!me) return
-    const q = supabase.from("leads").select("id, mover_id, status, customer_name, move_date, created_at")
+    const q = supabase.from("leads").select("id, mover_id, status, customer_name, move_date, created_at, connected_at")
     const { data: leads } = await (me.role === "mover" ? q.eq("mover_id", me.profileId) : q.ilike("customer_email", likeExact(me.user.email))).limit(500)
     const ids = (leads || []).map((l) => l.id)
     if (!ids.length) return res.json({ ok: true, threads: [] })
@@ -4930,8 +4930,9 @@ app.get("/api/threads", async (req, res) => {
       }
     }
     const threads = (leads || [])
-      // A chat exists once a move is booked, and stays (read-only) after it's cancelled or done.
-      .filter((l) => l.status === "booked" || l.status === "completed" || (["cancelled", "declined"].includes(l.status) && byLead[l.id]?.last))
+      // A chat exists once the customer connects (or the move is booked), and stays (read-only) after it's
+      // cancelled or done. Without the connect fee, an open request shows once someone has written.
+      .filter((l) => isConnected(l) || (!feeRequired() && ["sent", "offered"].includes(l.status) && byLead[l.id]?.last) || (["cancelled", "declined"].includes(l.status) && byLead[l.id]?.last))
       .map((l) => {
         const st = (states || []).find((x) => x.lead_id === l.id), last = byLead[l.id]?.last
         // Removed stays removed unless a newer message comes in.
