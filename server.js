@@ -842,6 +842,7 @@ app.post("/api/leads", async (req, res) => {
       photoUrls,
       preferredTime,
       items,
+      otherItems,
     } = req.body || {}
 
     if (req.authEmail) req.body.customerEmail = req.authEmail
@@ -853,10 +854,19 @@ app.post("/api/leads", async (req, res) => {
       })
     }
 
+    // Items the customer typed in because they aren't on the list: a short name, a rough size and a count.
+    // Kept to 20 entries of plain text; stored with the list counts as items.other.
+    const SIZES = new Set(["Small", "Medium", "Large"])
+    const other = (Array.isArray(otherItems) ? otherItems : []).slice(0, 20).map((o) => ({
+      name: typeof o?.name === "string" ? o.name.replace(/[\u0000-\u001f\u007f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 60) : "",
+      size: SIZES.has(o?.size) ? o.size : "Medium",
+      qty: Number.isInteger(o?.qty) ? Math.min(50, Math.max(0, o.qty)) : 0,
+    })).filter((o) => o.name && o.qty > 0)
+
     // A request has to say what's moving: at least one item in the truck.
-    const itemCount = items && typeof items === "object" && !Array.isArray(items)
+    const itemCount = (items && typeof items === "object" && !Array.isArray(items)
       ? Object.values(items).reduce((n, q) => n + (Number.isFinite(Number(q)) && Number(q) > 0 ? Math.floor(Number(q)) : 0), 0)
-      : Array.isArray(items) ? items.length : 0
+      : Array.isArray(items) ? items.length : 0) + other.reduce((n, o) => n + o.qty, 0)
     if (itemCount < 1) {
       return res.status(400).json({ ok: false, code: "TRUCK_EMPTY", error: "Your truck is empty. Add items to continue." })
     }
@@ -946,9 +956,12 @@ app.post("/api/leads", async (req, res) => {
         preferred_time: preferredTime || null,
         sent_status: "pending",
         // The app's item list, e.g. { "sofa": 1, "box": 20 }. Only whole numbers 0-500 are kept.
-        items: items && typeof items === "object" && !Array.isArray(items)
-          ? Object.fromEntries(Object.entries(items).filter(([k, v]) => /^[a-z_]{1,30}$/.test(k) && Number.isInteger(v) && v >= 0 && v <= 500).slice(0, 60))
-          : null,
+        items: (() => {
+          const counts = items && typeof items === "object" && !Array.isArray(items)
+            ? Object.fromEntries(Object.entries(items).filter(([k, v]) => k !== "other" && /^[a-z_]{1,30}$/.test(k) && Number.isInteger(v) && v >= 0 && v <= 500).slice(0, 60))
+            : null
+          return other.length ? { ...(counts || {}), other } : counts
+        })(),
       }])
       .select("id")
       .single()

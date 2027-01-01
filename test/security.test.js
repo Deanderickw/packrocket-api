@@ -187,6 +187,17 @@ const ok = (name, cond, extra) => { cond ? pass++ : fail++; console.log((cond ? 
   // 11. The old message route is retired
   r = await api(CB, 'POST', '/api/message', { customerName: 'Bob', customerPhone: '+12515550123', moverId: 'mvA', message: 'hi' }); ok('the old message route is turned off', r.s === 410, r)
 
+  // 12. Typed-in items are cleaned: plain text only, capped, and they count toward the truck
+  const before = (DB.leads || []).length
+  r = await api(CA, 'POST', '/api/leads', { customerName: 'Ann', customerPhone: '+12515550155', moveDate: '2027-03-02', moverId: 'mvA', items: {},
+    otherItems: [{ name: '<img src=x onerror=alert(1)>Treadmill', size: 'Large', qty: 2 }, { name: 'x'.repeat(200), size: 'Huge', qty: 999 }, { name: '', size: 'Small', qty: 1 }, { name: 'Safe', size: 'Small', qty: -3 }] })
+  const saved = (DB.leads || [])[before]?.items?.other || []
+  ok('a request with only typed-in items goes through', r.s === 200 || r.s === 201, r)
+  ok('typed-in item names lose HTML and are capped at 60 characters', saved.length === 2 && !/[<>]/.test(saved[0].name) && saved[1].name.length === 60, saved)
+  ok('typed-in sizes and counts are kept to the allowed range', saved[1].size === 'Medium' && saved[1].qty === 50 && saved[0].qty === 2, saved)
+  r = await api(CA, 'POST', '/api/leads', { customerName: 'Ann', customerPhone: '+12515550155', moveDate: '2027-03-03', moverId: 'mvA', items: {}, otherItems: [{ name: '', size: 'Small', qty: 3 }] })
+  ok('blank typed-in items do not count as a full truck', r.s === 400 && r.j?.code === 'TRUCK_EMPTY', r)
+
   console.log(`\n${pass} passed, ${fail} failed`)
   process.exit(0)
 })().catch((e) => { console.error(e); process.exit(1) })
