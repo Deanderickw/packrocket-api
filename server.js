@@ -3480,17 +3480,31 @@ app.post("/api/update-email", async (req, res) => {
 
 app.post("/api/support", async (req, res) => {
   try {
-    const { name, email, subject, message } = req.body || {}
-    if (!name || !email || !message) {
-      return res.status(400).json({ ok: false, error: "Missing fields" })
+    const b = req.body || {}
+    // A hidden field people never see; forms filled in by bots fill it. Answer as if sent, send nothing.
+    if (String(b.website || "").trim()) return res.json({ ok: true })
+    // One line of plain text: no control characters or line breaks (they could forge email headers), capped.
+    const line = (v, max) => String(v ?? "").replace(/[\u0000-\u001f\u007f<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, max)
+    const name = line(b.name, 80)
+    const email = normalizeEmail(line(b.email, 254))
+    const topic = ["Customer", "Mover", "Other"].includes(b.topic) ? b.topic : "Other"
+    const subject = line(b.subject, 120)
+    const message = String(b.message ?? "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim().slice(0, 4000)
+    if (!name || !message) return res.status(400).json({ ok: false, error: "Add your name and a message." })
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return res.status(400).json({ ok: false, error: "Enter an email like you@email.com so we can write back." })
+    if (message.length < 5) return res.status(400).json({ ok: false, error: "Tell us a little more in your message." })
+    // On top of the general limit: at most 5 messages an hour from one address or one email.
+    if (over(`support:${req.ip || "?"}`, 5, 60 * MIN) || over(`support:${email}`, 5, 60 * MIN)) {
+      return res.status(429).json({ ok: false, code: "SLOW_DOWN", error: "You've sent a few messages already. Please wait a bit, or email support@packrocket.co." })
     }
-    await resend.emails.send({
+    const r = await resend.emails.send({
       from: "PackRocket Support <leads@packrocket.co>",
-      to: [process.env.LEADS_BCC_EMAIL],
+      to: [process.env.SUPPORT_EMAIL || process.env.LEADS_BCC_EMAIL || "support@packrocket.co"],
       replyTo: email,
-      subject: `Support: ${subject || "General"} — ${name}`,
-      text: `Name: ${name}\nEmail: ${email}\nSubject: ${subject}\n\n${message}`,
+      subject: `Support (${topic}): ${subject || "New message"} from ${name}`,
+      text: `Name: ${name}\nEmail: ${email}\nFrom: ${topic}\nSubject: ${subject || "-"}\n\n${message}\n\nReply to this email to answer ${name}.`,
     })
+    if (r?.error) return res.status(502).json({ ok: false, error: "We couldn't send that just now. Email support@packrocket.co." })
     return res.json({ ok: true })
   } catch (err) {
     console.error("/api/support error:", err)

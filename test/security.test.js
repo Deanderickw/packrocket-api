@@ -198,6 +198,20 @@ const ok = (name, cond, extra) => { cond ? pass++ : fail++; console.log((cond ? 
   r = await api(CA, 'POST', '/api/leads', { customerName: 'Ann', customerPhone: '+12515550155', moveDate: '2027-03-03', moverId: 'mvA', items: {}, otherItems: [{ name: '', size: 'Small', qty: 3 }] })
   ok('blank typed-in items do not count as a full truck', r.s === 400 && r.j?.code === 'TRUCK_EMPTY', r)
 
+  // 13. The website's contact form: goes to PackRocket only, needs a real email, can't forge headers, is limited
+  sent.length = 0
+  r = await api(null, 'POST', '/api/support', { name: 'Kim', email: 'not-an-email', message: 'Hello there' })
+  ok('a contact message without a real email is refused', r.s === 400 && sent.length === 0, r)
+  r = await api(null, 'POST', '/api/support', { name: 'Kim\r\nBcc: victim@elsewhere.com', email: 'kim@test.co', topic: 'Mover', subject: 'Hi\nBcc: x@y.co', message: 'Can I list two trucks?', to: 'victim@elsewhere.com' })
+  const cm = sent[sent.length - 1] || {}
+  ok('a contact message is sent, with replies going to the sender', r.s === 200 && cm.replyTo === 'kim@test.co' && !/victim/.test(JSON.stringify(cm.to)), { r, cm })
+  ok('line breaks in the name and subject cannot add email headers', !/[\r\n]/.test(cm.subject || '') && /Support \(Mover\)/.test(cm.subject || ''), cm.subject)
+  sent.length = 0
+  r = await api(null, 'POST', '/api/support', { name: 'Bot', email: 'bot@test.co', message: 'Buy cheap stuff', website: 'http://spam.example' })
+  ok('the hidden spam trap answers ok and sends nothing', r.s === 200 && sent.length === 0, r)
+  let capped = false; for (let i = 0; i < 7; i++) { r = await api(null, 'POST', '/api/support', { name: 'Lee', email: 'lee@test.co', message: 'Message number ' + i }); if (r.s === 429) capped = true }
+  ok('one sender can only send a few contact messages an hour', capped, r)
+
   console.log(`\n${pass} passed, ${fail} failed`)
   process.exit(0)
 })().catch((e) => { console.error(e); process.exit(1) })
